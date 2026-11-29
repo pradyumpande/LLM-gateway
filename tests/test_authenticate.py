@@ -7,7 +7,8 @@ from fastapi.testclient import TestClient
 
 import app.main as main
 from app.auth import hash_key
-from app.config import ProviderConfig
+from app.config import ModelConfig, ModelsConfig, ProviderConfig, RoutingConfig
+from app.providers.openai_compat import OpenAICompatProvider
 
 
 def _configure_auth_dependencies(monkeypatch, *, auth_row):
@@ -22,6 +23,7 @@ def _configure_auth_dependencies(monkeypatch, *, auth_row):
         ping=AsyncMock(),
         aclose=AsyncMock(),
     )
+    monkeypatch.setenv("TEST_KEY", "not-a-real-provider-key")
     monkeypatch.setattr(
         main,
         "Settings",
@@ -29,6 +31,18 @@ def _configure_auth_dependencies(monkeypatch, *, auth_row):
             database_url="postgresql://test",
             redis_url="redis://test",
             models_config_path="config/models.yaml",
+            request_deadline_s=45,
+            provider_call_timeout_s=30,
+            stream_first_chunk_timeout_s=15,
+            max_attempts_per_candidate=2,
+            retry_backoff_base_s=0.25,
+            retry_backoff_cap_s=2,
+            breaker_failure_threshold=5,
+            breaker_cooldown_s=30,
+            breaker_max_cooldown_s=300,
+            penalty_default_s=10,
+            penalty_max_s=60,
+            penalty_model_not_found_s=300,
             qdrant_url="http://qdrant.test",
             qdrant_api_key=None,
             pii_score_threshold=0.5,
@@ -59,7 +73,24 @@ def _configure_auth_dependencies(monkeypatch, *, auth_row):
     monkeypatch.setattr(
         main,
         "load_models_config",
-        lambda _path: SimpleNamespace(providers={}),
+        lambda _path: ModelsConfig(
+            providers={
+                "test-provider": ProviderConfig(
+                    base_url="https://provider.test/v1",
+                    api_key_env="TEST_KEY",
+                )
+            },
+            models={
+                alias: ModelConfig(
+                    provider="test-provider",
+                    model_id=alias,
+                )
+                for alias in ("mock-fast", "groq-8b")
+            },
+            routing=RoutingConfig(
+                tiers={"cheap": ["mock-fast"], "strong": ["groq-8b"]}
+            ),
+        ),
     )
     monkeypatch.setattr(main, "validate_config", lambda config, _env: config)
     monkeypatch.setattr(
@@ -143,30 +174,14 @@ def test_valid_key_authenticates_caches_context_and_proceeds(monkeypatch):
         "pii_action": "mask",
     }
     database, redis = _configure_auth_dependencies(monkeypatch, auth_row=row)
-    monkeypatch.setattr(
-        main,
-        "resolve",
-        lambda alias: (
-            ProviderConfig(
-                base_url="https://provider.test/v1",
-                api_key_env="TEST_KEY",
-            ),
-            "provider-model",
-            "provider-key",
-        ),
-    )
+    async def fake_chat(self, payload, model_id, timeout=None):
+        _ = self, payload, model_id, timeout
+        return {
+            "choices": [{"message": {"content": "authenticated"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        }
 
-    class FakeProvider:
-        def __init__(self, **kwargs):
-            pass
-
-        async def chat(self, payload):
-            return {
-                "choices": [{"message": {"content": "authenticated"}}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-            }
-
-    monkeypatch.setattr(main, "OpenAICompatProvider", FakeProvider)
+    monkeypatch.setattr(OpenAICompatProvider, "chat", fake_chat)
 
     with TestClient(main.app) as client:
         response = client.post(

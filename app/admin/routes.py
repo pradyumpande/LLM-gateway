@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 from app.auth import generate_key, hash_key, key_prefix
 from app.config import Settings
+from app.router.classifier import classify_request
 
 
 def require_admin_token(
@@ -44,6 +45,48 @@ router = APIRouter(
     tags=["admin"],
     dependencies=[Depends(require_admin_token)],
 )
+
+
+@router.post("/route-preview")
+async def route_preview(payload: dict, request: Request) -> dict:
+    decision = classify_request(
+        payload,
+        request.app.state.router.strong_threshold,
+    )
+    return {
+        "tier": decision.tier,
+        "score": decision.score,
+        "reasons": decision.reasons,
+    }
+
+
+@router.get("/providers")
+async def list_providers(request: Request) -> dict:
+    gateway_router = request.app.state.router
+    now = gateway_router.executor.clock()
+    penalties = {
+        alias: round(until - now, 1)
+        for alias, until in gateway_router.executor.penalty.items()
+        if until > now
+    }
+    return {
+        "breakers": gateway_router.breakers.snapshot(),
+        "penalties": penalties,
+    }
+
+
+@router.post("/providers/{name}/reset")
+async def reset_provider(name: str, request: Request) -> dict[str, bool]:
+    gateway_router = request.app.state.router
+    try:
+        gateway_router.breakers.get(name).reset()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Unknown provider.") from exc
+    for alias, provider in gateway_router.alias_provider.items():
+        if provider == name:
+            gateway_router.executor.penalty.pop(alias, None)
+    return {"ok": True}
+
 
 @router.post("/teams")
 async def create_team(team: TeamCreate, request: Request) -> dict:

@@ -3,29 +3,47 @@ from typing import Any
 
 import httpx
 
+from app.config import ProviderConfig
+
 
 class ProviderError(Exception):
-    def __init__(self, status_code: int, message: str, retryable: bool) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        retryable: bool = False,
+        *,
+        kind: str = "http",
+        retry_after_s: float | None = None,
+    ) -> None:
         super().__init__(message)
-        self.status_code = status_code
-        self.message = message
-        self.retryable = retryable
+        self.status_code, self.message, self.retryable = (
+            status_code,
+            message,
+            retryable,
+        )
+        self.kind = kind
+        self.retry_after_s = retry_after_s
 
 
 class BaseProvider(ABC):
     def __init__(
         self,
-        *,
-        base_url: str,
-        model_id: str,
+        name: str,
+        cfg: ProviderConfig,
         api_key: str,
         client: httpx.AsyncClient,
     ) -> None:
-        self.base_url = base_url
-        self.model_id = model_id
+        self.name = name
+        self.cfg = cfg
         self.api_key = api_key
         self.client = client
 
     @abstractmethod
-    async def chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def chat(
+        self,
+        payload: dict[str, Any],
+        model_id: str,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
         raise NotImplementedError

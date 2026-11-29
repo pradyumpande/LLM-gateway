@@ -12,7 +12,14 @@ from fastapi.testclient import TestClient
 import app.main as main
 from app.budget import alert_key, current_month, spend_key
 from app.auth import generate_key, hash_key, key_prefix
-from app.config import ProviderConfig, Settings
+from app.config import (
+    ModelConfig,
+    ModelsConfig,
+    ProviderConfig,
+    RoutingConfig,
+    Settings,
+)
+from app.providers.openai_compat import OpenAICompatProvider
 
 
 @pytest.fixture(scope="module")
@@ -87,34 +94,48 @@ def api_harness(monkeypatch, live_services, analyzer):
         identities.append(identity)
         calls = []
 
-        class FakeProvider:
-            def __init__(self, **kwargs):
-                pass
-
-            async def chat(self, payload):
-                calls.append(deepcopy(payload))
-                return {
-                    "id": "fake-response",
-                    "object": "chat.completion",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {"role": "assistant", "content": "ok"},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {
-                        "prompt_tokens": 0,
-                        "completion_tokens": 0,
-                        "total_tokens": 0,
-                    },
-                }
+        async def fake_chat(self, payload, model_id, timeout=None):
+            _ = self, model_id, timeout
+            calls.append(deepcopy(payload))
+            return {
+                "id": "fake-response",
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                },
+            }
 
         monkeypatch.setattr(main, "Settings", lambda: settings or live_services)
+        monkeypatch.setenv("TEST_PROVIDER_KEY", "not-a-real-provider-key")
         monkeypatch.setattr(
             main,
             "load_models_config",
-            lambda _path: SimpleNamespace(providers={}),
+            lambda _path: ModelsConfig(
+                providers={
+                    "test-provider": ProviderConfig(
+                        base_url="http://provider.invalid",
+                        api_key_env="TEST_PROVIDER_KEY",
+                    )
+                },
+                models={
+                    "mock-fast": ModelConfig(
+                        provider="test-provider",
+                        model_id="fake-model",
+                    )
+                },
+                routing=RoutingConfig(
+                    tiers={"cheap": ["mock-fast"], "strong": ["mock-fast"]}
+                ),
+            ),
         )
         monkeypatch.setattr(main, "validate_config", lambda config, _env: config)
         monkeypatch.setattr(main, "build_analyzer", lambda: analyzer)
@@ -126,19 +147,7 @@ def api_harness(monkeypatch, live_services, analyzer):
                 name=model_name,
             ),
         )
-        monkeypatch.setattr(
-            main,
-            "resolve",
-            lambda alias: (
-                ProviderConfig(
-                    base_url="http://provider.invalid",
-                    api_key_env="TEST_PROVIDER_KEY",
-                ),
-                "fake-model",
-                "not-a-real-provider-key",
-            ),
-        )
-        monkeypatch.setattr(main, "OpenAICompatProvider", FakeProvider)
+        monkeypatch.setattr(OpenAICompatProvider, "chat", fake_chat)
 
         with TestClient(main.app) as client:
             response = client.post(

@@ -13,7 +13,7 @@ from starlette.requests import Request
 from app import admin
 from app.auth import AuthContext, authenticate, hash_key
 from app.budget import current_month, spend_key
-from app.config import ProviderConfig, Settings
+from app.config import ModelConfig, ModelsConfig, ProviderConfig, RoutingConfig, Settings
 from app.main import app
 from app.ratelimit import check_rate_limit
 
@@ -216,6 +216,18 @@ async def test_mock_fast_budget_rejects_after_first_success(
             database_url="postgresql://test",
             redis_url=redis_url,
             models_config_path="config/models.yaml",
+            request_deadline_s=45,
+            provider_call_timeout_s=30,
+            stream_first_chunk_timeout_s=15,
+            max_attempts_per_candidate=2,
+            retry_backoff_base_s=0.25,
+            retry_backoff_cap_s=2,
+            breaker_failure_threshold=5,
+            breaker_cooldown_s=30,
+            breaker_max_cooldown_s=300,
+            penalty_default_s=10,
+            penalty_max_s=60,
+            penalty_model_not_found_s=300,
             qdrant_url="http://qdrant.test",
             qdrant_api_key=None,
             pii_score_threshold=0.5,
@@ -245,8 +257,25 @@ async def test_mock_fast_budget_rejects_after_first_success(
     )
     monkeypatch.setattr(
         "app.main.load_models_config",
-        lambda _path: SimpleNamespace(providers={}),
+        lambda _path: ModelsConfig(
+            providers={
+                "test-provider": ProviderConfig(
+                    base_url="https://provider.test/v1",
+                    api_key_env="TEST_KEY",
+                )
+            },
+            models={
+                "mock-fast": ModelConfig(
+                    provider="test-provider",
+                    model_id="mock-1",
+                )
+            },
+            routing=RoutingConfig(
+                tiers={"cheap": ["mock-fast"], "strong": ["mock-fast"]}
+            ),
+        ),
     )
+    monkeypatch.setenv("TEST_KEY", "not-a-real-provider-key")
     monkeypatch.setattr("app.main.validate_config", lambda config, _env: config)
     monkeypatch.setattr(
         "app.main.FastEmbedEmbedder",
@@ -265,20 +294,18 @@ async def test_mock_fast_budget_rejects_after_first_success(
         lambda url: redis.from_url(url, decode_responses=True),
     )
     monkeypatch.setattr("app.main.check_rate_limit", AsyncMock(return_value=(True, 0)))
-    monkeypatch.setattr("app.main.resolve", lambda alias: (
-        ProviderConfig(base_url="https://provider.test/v1", api_key_env="TEST_KEY"),
-        "mock-1",
-        "test-key",
-    ))
     monkeypatch.setattr(
-        "app.main.OpenAICompatProvider",
-        lambda **kwargs: SimpleNamespace(
-            chat=AsyncMock(
-                return_value={
-                    "choices": [{"message": {"content": "mock reply"}}],
-                    "usage": {"prompt_tokens": 20, "completion_tokens": 10},
-                }
-            )
+        "app.providers.openai_compat.OpenAICompatProvider.chat",
+        AsyncMock(
+            return_value={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": "mock reply"},
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+            }
         ),
     )
     app.dependency_overrides[authenticate] = lambda: context
@@ -304,7 +331,7 @@ async def test_mock_fast_budget_rejects_after_first_success(
                     },
                 )
         assert first.status_code == 200
-        assert first.headers["x-cost"] == "0.04"
+        assert first.headers["x-cost"] == "0.040000"
         assert second.status_code == 429
         assert second.json()["error"]["code"] == "budget_exceeded"
     finally:

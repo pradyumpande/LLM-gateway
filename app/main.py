@@ -26,17 +26,18 @@ from app.cache.semantic import SemanticCache, collection_name
 from app.cache.service import CacheService, cleanup_loop, materialise
 from app.config import (
     Settings,
-    UnknownModelAliasError,
     load_models_config,
-    resolve,
     validate_config,
 )
 from app.errors import OpenAIAPIError, openai_error
 from app.guardrails.pii import build_analyzer
 from app.guardrails.pipeline import run_input_guardrails
 from app.providers.base import ProviderError
-from app.providers.openai_compat import OpenAICompatProvider
 from app.ratelimit import check_rate_limit
+from app.router import ModelNotFound, Router
+from app.router.errors import AllProvidersFailed, chain_string
+from app.router.helpers import all_failed_response, extract_usage
+from app.router.streaming import stream_response
 from app.usage.pricing import cost_usd
 
 
@@ -82,6 +83,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         app.state.cache = None
         app.state.settings = settings
         app.state.models_config = models_config
+        app.state.router = Router(
+            models_config,
+            settings,
+            client,
+            provider_env,
+        )
+        app.state.bg_tasks = set()
         try:
             db_pool = await db.create_pool(settings.database_url)
             redis_connection = redis_client.create_client(settings.redis_url)
@@ -141,23 +149,30 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             yield
         finally:
             try:
-                if cleanup_task is not None:
-                    cleanup_task.cancel()
-                    try:
-                        await cleanup_task
-                    except asyncio.CancelledError:
-                        pass
+                if app.state.bg_tasks:
+                    await asyncio.gather(
+                        *tuple(app.state.bg_tasks),
+                        return_exceptions=True,
+                    )
             finally:
                 try:
-                    if qdrant_client is not None:
-                        await qdrant_client.close()
+                    if cleanup_task is not None:
+                        cleanup_task.cancel()
+                        try:
+                            await cleanup_task
+                        except asyncio.CancelledError:
+                            pass
                 finally:
                     try:
-                        if redis_connection is not None:
-                            await redis_connection.aclose()
+                        if qdrant_client is not None:
+                            await qdrant_client.close()
                     finally:
-                        if db_pool is not None:
-                            await db_pool.close()
+                        try:
+                            if redis_connection is not None:
+                                await redis_connection.aclose()
+                        finally:
+                            if db_pool is not None:
+                                await db_pool.close()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -181,8 +196,18 @@ async def add_request_id(request: Request, call_next: Any):
     return response
 
 
-def _error_response(status_code: int, message: str) -> JSONResponse:
-    return openai_error(status_code, message, "provider_error", status_code)
+def _error_response(
+    status_code: int,
+    message: str,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    return openai_error(
+        status_code,
+        message,
+        "provider_error",
+        status_code,
+        headers=headers,
+    )
 
 
 def _finish_chat_response(
@@ -214,7 +239,7 @@ def _finish_chat_response(
     )
     target_response = result if isinstance(result, Response) else response
     target_response.headers["X-Team"] = auth.team_name
-    target_response.headers["X-Cost"] = cost_value
+    target_response.headers.setdefault("X-Cost", cost_value)
     return result
 
 
@@ -320,17 +345,26 @@ async def chat_completions(
             req.model,
         )
 
-    if req.stream:
+    payload = guard.payload
+
+    settings = request.app.state.settings
+    router: Router = request.app.state.router
+    try:
+        plan = router.plan(payload)
+    except ModelNotFound as exc:
         return _finish_chat_response(
-            _error_response(400, "Streaming is not supported yet."),
+            openai_error(
+                404,
+                str(exc),
+                "invalid_request_error",
+                "model_not_found",
+                headers=dict(response.headers),
+            ),
             response,
             auth,
             req.model,
         )
 
-    payload = guard.payload
-
-    settings = request.app.state.settings
     cache = request.app.state.cache
     info = build_cache_info(
         payload,
@@ -345,6 +379,17 @@ async def chat_completions(
         sem_max=settings.semantic_max_chars,
     )
     lookup = await cache.lookup(info)
+    if req.stream:
+        response.headers["X-Cache"] = "BYPASS"
+        response.headers["X-Cache-Bypass"] = "stream"
+        return await stream_response(
+            request,
+            auth,
+            payload,
+            plan,
+            time.monotonic() + settings.request_deadline_s,
+            month,
+        )
     if lookup.kind is not None and lookup.entry is not None:
         body = materialise(lookup.entry)
         saved = float(lookup.entry["cost_usd"])
@@ -385,80 +430,61 @@ async def chat_completions(
     if info.bypass_reason:
         response.headers["X-Cache-Bypass"] = info.bypass_reason
 
-    try:
-        provider_config, model_id, api_key = resolve(req.model)
-    except UnknownModelAliasError as exc:
-        return _finish_chat_response(
-            _error_response(404, str(exc)), response, auth, req.model
-        )
-    except ValueError as exc:
-        return _finish_chat_response(
-            _error_response(500, str(exc)), response, auth, req.model
-        )
+    for candidate in plan.candidates:
+        try:
+            cost_usd(candidate, 0, 0)
+        except ValueError as exc:
+            return _finish_chat_response(
+                _error_response(503, str(exc), dict(response.headers)),
+                response,
+                auth,
+                req.model,
+                cost=None,
+            )
 
     try:
-        cost_usd(req.model, 0, 0)
-    except ValueError as exc:
-        return _finish_chat_response(
-            _error_response(503, str(exc)),
-            response,
-            auth,
-            req.model,
-            cost=None,
+        alias, result, attempts = await router.executor.run(
+            plan.candidates,
+            lambda candidate, timeout: router.chat(candidate, payload, timeout),
+            time.monotonic() + settings.request_deadline_s,
         )
-
-    provider = OpenAICompatProvider(
-        base_url=provider_config.base_url,
-        model_id=model_id,
-        api_key=api_key,
-        client=request.app.state.http_client,
-    )
-
-    try:
-        result = await provider.chat(payload)
     except ProviderError as exc:
         return _finish_chat_response(
-            _error_response(exc.status_code, exc.message),
-            response,
-            auth,
-            req.model,
-            cost=None,
-        )
-
-    usage = result.get("usage")
-    if not isinstance(usage, dict):
-        return _finish_chat_response(
-            _error_response(
-                502,
-                "Provider response is missing token usage required for budget accounting.",
+            openai_error(
+                exc.status_code,
+                exc.message,
+                "invalid_request_error",
+                "provider_rejected_request",
+                headers=dict(response.headers),
             ),
             response,
             auth,
             req.model,
             cost=None,
         )
-    prompt_tokens = usage.get("prompt_tokens")
-    completion_tokens = usage.get("completion_tokens")
-    if (
-        not isinstance(prompt_tokens, int)
-        or isinstance(prompt_tokens, bool)
-        or not isinstance(completion_tokens, int)
-        or isinstance(completion_tokens, bool)
-        or prompt_tokens < 0
-        or completion_tokens < 0
-    ):
+    except AllProvidersFailed as exc:
+        failure_response = all_failed_response(exc)
+        failure_response.headers.update(response.headers)
         return _finish_chat_response(
-            _error_response(
-                502,
-                "Provider response contains invalid token usage for budget accounting.",
-            ),
+            failure_response,
             response,
             auth,
             req.model,
             cost=None,
         )
 
-    cost = cost_usd(req.model, prompt_tokens, completion_tokens)
+    prompt_tokens, completion_tokens, estimated = extract_usage(result, payload)
+    try:
+        cost = cost_usd(alias, prompt_tokens, completion_tokens)
+    except ValueError as exc:
+        return _finish_chat_response(
+            _error_response(503, str(exc), dict(response.headers)),
+            response,
+            auth,
+            req.model,
+            cost=None,
+        )
+
     await record_spend(
         request.app.state.redis,
         request.app.state.db,
@@ -467,20 +493,44 @@ async def chat_completions(
         cost,
     )
 
+    provider = router.alias_provider[alias]
+    request.state.model_used = alias
+    request.state.provider = provider
+    request.state.fallback_chain = chain_string(attempts)
+    request.state.route_tier = plan.tier
+    request.state.route_score = plan.score
+    request.state.route_reasons = plan.reasons
+    request.state.usage_estimated = estimated
     background_tasks.add_task(
         cache.store,
         info,
         lookup.vector,
         result,
         float(cost),
-        req.model,
-        provider_config.base_url,
+        alias,
+        provider,
     )
+    headers = dict(response.headers)
+    headers.update(
+        {
+            "X-Model": alias,
+            "X-Provider": provider,
+            "X-Route-Tier": plan.tier,
+            "X-Fallback-Chain": chain_string(attempts),
+            "X-Attempts": str(
+                sum(attempt.outcome != "skipped" for attempt in attempts)
+            ),
+            "X-Cost": f"{cost:.6f}",
+            "X-Usage-Estimated": str(estimated).lower(),
+        }
+    )
+    if plan.score is not None:
+        headers["X-Route-Score"] = str(plan.score)
     return _finish_chat_response(
-        result,
+        JSONResponse(result, headers=headers),
         response,
         auth,
-        req.model,
+        alias,
         prompt_tokens,
         completion_tokens,
         cost,
@@ -494,9 +544,36 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/v1/models")
+async def list_models(
+    request: Request,
+    auth: AuthContext = Depends(authenticate),
+) -> dict[str, Any]:
+    _ = auth
+    gateway_router: Router = request.app.state.router
+    model_ids = list(
+        dict.fromkeys(
+            ["auto", *gateway_router.tiers, *gateway_router.models]
+        )
+    )
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": model_id,
+                "object": "model",
+                "created": 0,
+                "owned_by": "gateway",
+            }
+            for model_id in model_ids
+        ],
+    }
+
+
 @app.exception_handler(OpenAIAPIError)
 async def handle_openai_error(
-    request: Request,
+    _request: Request,
     exc: OpenAIAPIError,
 ) -> JSONResponse:
+    _ = _request
     return openai_error(exc.status_code, exc.message, exc.type, exc.code)

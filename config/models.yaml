@@ -33,7 +33,7 @@ models:                       # key = the alias clients send as "model"
     model_id: mock-1
 
 routing:
-  strong_threshold: 3
+  strong_threshold: 1
   tiers:
     cheap: [groq-8b, gemini-flash-lite, openrouter-free]
     strong: [groq-70b, gemini-flash, openrouter-free]

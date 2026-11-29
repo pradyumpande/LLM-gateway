@@ -105,6 +105,21 @@ def test_load_models_config_parses_yaml_models():
     ]
 
 
+def test_provider_config_defaults_and_customizes_request_compatibility():
+    defaults = ProviderConfig(base_url="https://provider.test/v1", api_key_env="KEY")
+    customized = ProviderConfig(
+        base_url="https://provider.test/v1",
+        api_key_env="KEY",
+        drop_params=["unsupported_option"],
+        stream_usage=False,
+    )
+
+    assert defaults.drop_params == []
+    assert defaults.stream_usage is True
+    assert customized.drop_params == ["unsupported_option"]
+    assert customized.stream_usage is False
+
+
 def test_load_models_config_uses_settings_path(tmp_path, monkeypatch):
     models_file = tmp_path / "models.yaml"
     models_file.write_text(
@@ -167,6 +182,7 @@ def test_validate_config_drops_unavailable_aliases_from_tiers(monkeypatch, caplo
         "cheap": ["cheap-a"],
         "strong": ["strong-a"],
     }
+    assert set(validated.models) == {"cheap-a", "strong-a"}
     assert "Dropping model alias 'cheap-b'" in caplog.text
 
 

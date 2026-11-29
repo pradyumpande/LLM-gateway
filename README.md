@@ -41,13 +41,14 @@ signals set `X-Injection-Flag: true`.
 
 ### Guardrail pipeline order
 
-The request path is `authenticate -> rate limit -> budget -> guardrails -> cache
-lookup -> provider -> spend -> cache store`. Input-size checks run before content
-analysis to reject oversized input cheaply. Bounded injection rules run before
-spaCy so a blocked request avoids the more expensive PII analysis. PII analysis
-runs in a worker thread to keep synchronous NLP work off the event loop. Cache
-hits return before model resolution or provider work; successful provider
-responses are stored in a background task after spend is recorded.
+The request path is `authenticate -> rate limit -> budget -> guardrails -> plan
+-> cache lookup -> provider execution -> spend -> cache store`. Input-size
+checks run before content analysis to reject oversized input cheaply. Bounded
+injection rules run before spaCy so a blocked request avoids the more expensive
+PII analysis. PII analysis runs in a worker thread to keep synchronous NLP work
+off the event loop. Unknown model names fail at planning before cache lookup;
+cache hits return before provider work, and successful responses are stored in
+a background task after spend is recorded.
 
 ### Provider and routing configuration
 
@@ -71,6 +72,77 @@ Start the three mock servers from PowerShell with
 make provider A return injected 503 errors, then restore it with
 `{"fail_rate":0}`. Streaming supports `stream_options.include_usage`; set
 `stream_fail_after` through `/_control` to inject a mid-stream abort.
+
+### Provider circuit breakers
+
+`app/router/breaker.py` provides a synchronous circuit breaker and an in-memory
+registry. The breaker is closed until its consecutive failure threshold is
+reached, then stays open for its cooldown. After the cooldown it enters
+half-open and grants one probe at a time. A probe that is cancelled or ends
+without a success/failure verdict should call `release_probe()`; the probe
+lease also expires so an abandoned probe cannot block recovery forever.
+Successful probes close the breaker, while failed probes reopen it.
+
+`Retry-After` can extend the cooldown up to `max_cooldown_s`, but cannot shorten
+the configured cooldown. Timing uses a monotonic clock. The synchronous state
+transitions contain no `await`, so they do not interleave on a single asyncio
+event loop; registry state is process-local and is not shared across pods.
+
+`app/router/executor.py` coordinates ordered candidate attempts with provider
+breakers, model-specific cooldown penalties, retry classification, jittered
+backoff, and a request deadline. A 429 penalizes only the alias because the
+provider responded; fatal request errors are re-raised without fallback.
+Cancellation releases a half-open probe before propagating. The gateway router
+selects candidates from `auto`, a configured tier, or a pinned alias, then
+reports the actual responding alias, provider, tier, fallback chain, attempt
+count, cost, and whether token usage was estimated in response headers.
+
+Authenticated `GET /v1/models` lists `auto`, configured tiers, and available
+aliases. Admins can inspect breaker state and active alias penalties with
+`GET /admin/providers`, or reset a provider and its aliases' penalties with
+`POST /admin/providers/{name}/reset`.
+
+Chat requests with `"stream": true` return server-sent events and bypass the
+cache. The gateway waits for the provider's first data event before committing
+the response, so retries and fallback remain possible until then. An upstream
+failure after streaming begins is sent as an SSE error event followed by
+`[DONE]`; it cannot trigger fallback. Spend is finalized after the stream ends,
+using provider token usage when available and estimating it otherwise. Set a
+provider's `stream_usage: false` in `config/models.yaml` if it does not support
+`stream_options.include_usage`.
+
+### Request routing evaluation
+
+The rule-based classifier scores the latest user message for prompt length,
+code, reasoning language, math, long-output requests, tools, and structured
+output. The configured `routing.strong_threshold` selects the strong tier when
+the score meets or exceeds it. Inspect a decision with the admin-protected
+`POST /admin/route-preview` endpoint:
+
+```bash
+curl -s -X POST http://localhost:8000/admin/route-preview \
+  -H "X-Admin-Token: $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"Explain step by step why quicksort is O(n log n) on average and prove it"}]}'
+```
+
+Run `python tests/eval_router.py` to evaluate the 47 labeled cases in
+[`tests/data/route_cases.jsonl`](./tests/data/route_cases.jsonl). The evaluator
+uses a deterministic seed-7 shuffle, a 23-case development split, and a
+24-case held-out split. It selects the highest threshold with development hard
+recall of at least 0.90, breaking ties in favor of easy recall:
+
+| Threshold | Dev hard recall | Dev easy recall | Held-out hard recall | Held-out easy recall |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 (selected) | 1.000 | 0.833 | 1.000 | 1.000 |
+| 2 | 0.727 | 1.000 | 0.818 | 1.000 |
+
+Threshold 1 is configured in both model YAML files. It prioritizes sending
+labeled hard prompts to strong models; the development split has two
+long-but-easy prompts routed to strong because their medium-length score alone
+meets the threshold. This small, curated evaluation is not a production
+quality or cost guarantee; review the reported development and held-out
+misroutes when changing classifier rules or the dataset.
 
 ### Limitations
 

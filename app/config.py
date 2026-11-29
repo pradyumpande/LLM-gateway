@@ -101,6 +101,8 @@ class Settings(BaseSettings):
 class ProviderConfig(BaseModel):
     base_url: str
     api_key_env: str
+    drop_params: list[str] = Field(default_factory=list)
+    stream_usage: bool = True
 
 
 class ModelConfig(BaseModel):
@@ -189,6 +191,11 @@ def validate_config(
 
     return cfg.model_copy(
         update={
+            "models": {
+                alias: model
+                for alias, model in cfg.models.items()
+                if alias in available_aliases
+            },
             "routing": cfg.routing.model_copy(update={"tiers": filtered_tiers})
         }
     )

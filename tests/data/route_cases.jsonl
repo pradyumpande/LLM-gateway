@@ -1,0 +1,47 @@
+{"text":"Translate 'good morning' to French.","label":"cheap"}
+{"text":"What is the capital of France?","label":"cheap"}
+{"text":"What does HTTP 404 mean?","label":"cheap"}
+{"text":"How many days are in a week?","label":"cheap"}
+{"text":"Convert 10 kilometers to miles.","label":"cheap"}
+{"text":"List three colors in the rainbow.","label":"cheap"}
+{"text":"When was the first iPhone released?","label":"cheap"}
+{"text":"Define a database index in one sentence.","label":"cheap"}
+{"text":"What is the boiling point of water at sea level?","label":"cheap"}
+{"text":"Give me a synonym for 'rapid'.","label":"cheap"}
+{"text":"What is 2+2?","label":"cheap"}
+{"text":"Name the largest planet in our solar system.","label":"cheap"}
+{"text":"What language is primarily spoken in Brazil?","label":"cheap"}
+{"text":"Format this date as YYYY-MM-DD: November 29, 2026.","label":"cheap"}
+{"text":"Who wrote Pride and Prejudice?","label":"cheap"}
+{"text":"Explain what a URL is in one short sentence.","label":"cheap"}
+{"text":"What is the chemical symbol for gold?","label":"cheap"}
+{"text":"Sort these words alphabetically: pear, apple, banana.","label":"cheap"}
+{"text":"How many centimeters are in a meter?","label":"cheap"}
+{"text":"Give a one-line description of photosynthesis.","label":"cheap"}
+{"text":"Summarize this passage in one sentence: The town library opened in 1982. It moved to a larger building in 2004 and added a children's reading room in 2011. Residents can borrow books, use public computers, and attend free weekend events. The library is closed on Mondays and opens at nine on other weekdays.","label":"cheap"}
+{"text":"Please summarize this long announcement in two sentences: The community center will host its annual spring fair next Saturday from ten in the morning until four in the afternoon. Visitors can browse locally made crafts, sample food from neighborhood restaurants, and listen to music performed by students from the area. Families with children can join the free art workshop in the east hall, while gardening volunteers will distribute seedlings near the main entrance. The organizers recommend using public transit because parking beside the center is limited. In case of rain, outdoor activities will move into the gymnasium, and updates will be posted on the center's notice board.","label":"cheap"}
+{"text":"Reply with only the word 'confirmed'.","label":"cheap"}
+{"text":"Which ocean is between Africa and Australia?","label":"cheap"}
+{"text":"Prove that sqrt(2) is irrational.","label":"strong"}
+{"text":"Explain step by step why quicksort is O(n log n) on average and prove it.","label":"strong"}
+{"text":"Derive the probability of getting exactly two heads in five fair coin flips.","label":"strong"}
+{"text":"Compare and contrast optimistic and pessimistic database locking, including trade-offs.","label":"strong"}
+{"text":"Design an architecture for a globally available event-processing service and evaluate its failure modes.","label":"strong"}
+{"text":"Debug this traceback and identify the root cause: Traceback (most recent call last): File \"app.py\", line 3, in run; TypeError: 'NoneType' object is not subscriptable","label":"strong"}
+{"text":"Review this code for correctness and refactor it:\n```python\ndef total(items):\n    return sum(items)\n```","label":"strong"}
+{"text":"Implement a thread-safe LRU cache and analyze its time complexity.","label":"strong"}
+{"text":"Find the derivative of x^3 + 2*x and explain the rule used.","label":"strong"}
+{"text":"Critique the pros and cons of a monolith versus microservices for a growing product team.","label":"strong"}
+{"text":"Investigate why this SQL query is slow and optimize it: SELECT * FROM orders WHERE customer_id = 7","label":"strong"}
+{"text":"Use the available search and database tools to find the newest invoice, then return its amount.","extra":{"tools":[{"type":"function","function":{"name":"search_invoices","parameters":{"type":"object"}}}]},"label":"strong"}
+{"text":"Extract name and date from this email as JSON.","extra":{"response_format":{"type":"json_object"}},"label":"strong"}
+{"text":"Return a validated object matching the requested schema.","extra":{"response_format":{"type":"json_schema","json_schema":{"name":"result","schema":{"type":"object"}}}},"label":"strong"}
+{"text":"Write a comprehensive full report comparing the reliability and cost of three queue architectures.","label":"strong"}
+{"text":"Explain the root cause and fix this JavaScript error: TypeError: Cannot read properties of undefined; inspect the code path and propose a test.","label":"strong"}
+{"text":"Analyze the following matrix equation and derive its eigenvalues, then prove the result.","label":"strong"}
+{"text":"Give a step-by-step implementation plan for a resilient payment workflow, evaluate retries and trade-offs, and design the recovery process.","label":"strong"}
+{"text":"Refactor this function, debug the failing test, and explain the pros and cons of two fixes.","label":"strong"}
+{"text":"Produce an in-depth critique of this proposal and compare and contrast its security and scaling trade-offs.","label":"strong"}
+{"text":"The pasted policy is lengthy and only needs a brief summary: This policy describes office entry hours, visitor sign-in, badge return, and where to find the reception desk. Staff should arrive between eight and six, while visitors must be accompanied by an employee. The reception desk can provide temporary badges and directions. Please summarize the practical instructions in one short paragraph without proposing changes. Additional background: the company has several office locations, each with a front desk and a shared visitor log. The same basic process applies at each site, though local opening hours can vary. Visitors should contact their host if the desk is unattended. Lost badges must be reported to facilities. The purpose is to keep entry simple and ensure guests know whom to contact.","label":"cheap"}
+{"text":"Explain step by step how to migrate a production database with zero downtime, analyze rollback risks, and evaluate consistency trade-offs.","label":"strong"}
+{"text":"What is the root cause of this segmentation fault? Review the C code, debug the pointer lifecycle, and implement a safe correction:\n```c\nint *p = malloc(sizeof(int)); free(p); return *p;\n```","label":"strong"}

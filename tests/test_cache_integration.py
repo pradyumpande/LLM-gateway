@@ -28,7 +28,14 @@ from app.cache.keys import exact_key, params_hash, semantic_scope, sha
 from app.cache.policy import build_cache_info
 from app.cache.semantic import SemanticCache
 from app.cache.service import CacheService
-from app.config import ProviderConfig, Settings
+from app.config import (
+    ModelConfig,
+    ModelsConfig,
+    ProviderConfig,
+    RoutingConfig,
+    Settings,
+)
+from app.providers.openai_compat import OpenAICompatProvider
 
 
 @pytest.fixture
@@ -389,41 +396,55 @@ def test_api_cache_flow_with_live_redis_and_qdrant(
                 )
             ]
 
-    class FakeProvider:
-        def __init__(self, **kwargs):
-            self.model_id = kwargs["model_id"]
-
-        async def chat(self, payload):
-            content = payload["messages"][-1]["content"]
-            provider_calls.append(content)
-            finish_reason = (
-                "length"
-                if content == "A deliberately truncated cache response."
-                else "stop"
-            )
-            return {
-                "id": f"chatcmpl-integration-{len(provider_calls)}",
-                "choices": [
-                    {
-                        "finish_reason": finish_reason,
-                        "message": {
-                            "role": "assistant",
-                            "content": f"Mock reply to: {content}",
-                        },
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": 10,
-                    "completion_tokens": 5,
-                    "total_tokens": 15,
-                },
-            }
+    async def fake_chat(self, payload, model_id, timeout=None):
+        _ = self, model_id, timeout
+        content = payload["messages"][-1]["content"]
+        provider_calls.append(content)
+        finish_reason = (
+            "length"
+            if content == "A deliberately truncated cache response."
+            else "stop"
+        )
+        return {
+            "id": f"chatcmpl-integration-{len(provider_calls)}",
+            "choices": [
+                {
+                    "finish_reason": finish_reason,
+                    "message": {
+                        "role": "assistant",
+                        "content": f"Mock reply to: {content}",
+                    },
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+            },
+        }
 
     monkeypatch.setattr(main, "Settings", lambda: settings)
+    monkeypatch.setenv("TEST_API_KEY", "not-a-real-provider-key")
     monkeypatch.setattr(
         main,
         "load_models_config",
-        lambda _path: SimpleNamespace(providers={}),
+        lambda _path: ModelsConfig(
+            providers={
+                "test-provider": ProviderConfig(
+                    base_url="http://provider.test/v1",
+                    api_key_env="TEST_API_KEY",
+                )
+            },
+            models={
+                "mock-fast": ModelConfig(
+                    provider="test-provider",
+                    model_id="mock-1",
+                )
+            },
+            routing=RoutingConfig(
+                tiers={"cheap": ["mock-fast"], "strong": ["mock-fast"]}
+            ),
+        ),
     )
     monkeypatch.setattr(main, "validate_config", lambda config, _env: config)
     monkeypatch.setattr(admin_routes, "Settings", lambda: settings)
@@ -450,19 +471,7 @@ def test_api_cache_flow_with_live_redis_and_qdrant(
     monkeypatch.setattr(main, "build_analyzer", Mock(return_value=FakeAnalyzer()))
     monkeypatch.setattr(main, "collection_name", lambda _model: collection)
     monkeypatch.setattr(main, "check_rate_limit", AsyncMock(return_value=(True, 0)))
-    monkeypatch.setattr(
-        main,
-        "resolve",
-        lambda _alias: (
-            ProviderConfig(
-                base_url="http://provider.test/v1",
-                api_key_env="TEST_API_KEY",
-            ),
-            "mock-1",
-            "test-key",
-        ),
-    )
-    monkeypatch.setattr(main, "OpenAICompatProvider", FakeProvider)
+    monkeypatch.setattr(OpenAICompatProvider, "chat", fake_chat)
     monkeypatch.setattr(
         main,
         "cost_usd",

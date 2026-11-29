@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 import app.admin.routes as admin_routes
 import app.main as main
 from app.auth import hash_key
+from app.config import ModelConfig, ModelsConfig, ProviderConfig, RoutingConfig
 
 
 ADMIN_TOKEN = "test-admin-token"
@@ -28,6 +29,7 @@ def admin_client(monkeypatch):
         delete=AsyncMock(),
         aclose=AsyncMock(),
     )
+    monkeypatch.setenv("TEST_PROVIDER_KEY", "test-provider-key")
     monkeypatch.setattr(
         main,
         "Settings",
@@ -35,6 +37,18 @@ def admin_client(monkeypatch):
             database_url="postgresql://test",
             redis_url="redis://test",
             models_config_path="config/models.yaml",
+            request_deadline_s=45,
+            provider_call_timeout_s=30,
+            stream_first_chunk_timeout_s=15,
+            max_attempts_per_candidate=2,
+            retry_backoff_base_s=0.25,
+            retry_backoff_cap_s=2,
+            breaker_failure_threshold=5,
+            breaker_cooldown_s=30,
+            breaker_max_cooldown_s=300,
+            penalty_default_s=10,
+            penalty_max_s=60,
+            penalty_model_not_found_s=300,
             qdrant_url="http://qdrant.test",
             qdrant_api_key=None,
             pii_score_threshold=0.5,
@@ -65,7 +79,24 @@ def admin_client(monkeypatch):
     monkeypatch.setattr(
         main,
         "load_models_config",
-        lambda _path: SimpleNamespace(providers={}),
+        lambda _path: ModelsConfig(
+            providers={
+                "test-provider": ProviderConfig(
+                    base_url="https://provider.test/v1",
+                    api_key_env="TEST_PROVIDER_KEY",
+                )
+            },
+            models={
+                "mock-fast": ModelConfig(
+                    provider="test-provider",
+                    model_id="mock-1",
+                )
+            },
+            routing=RoutingConfig(
+                strong_threshold=3,
+                tiers={"cheap": ["mock-fast"], "strong": ["mock-fast"]},
+            ),
+        ),
     )
     monkeypatch.setattr(main, "validate_config", lambda config, _env: config)
     monkeypatch.setattr(
@@ -104,6 +135,64 @@ def test_admin_routes_reject_missing_and_invalid_tokens(admin_client):
     ).status_code == 401
     assert client.delete("/admin/cache").status_code == 401
     database.fetch.assert_not_awaited()
+
+
+def test_route_preview_returns_decision_for_admin_request(admin_client):
+    client, _, _ = admin_client
+
+    response = client.post(
+        "/admin/route-preview",
+        headers=HEADERS,
+        json={
+            "messages": [
+                {
+                    "role": "user",
+                    "content": (
+                        "Explain step by step why quicksort is O(n log n) "
+                        "on average and prove it"
+                    ),
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "tier": "strong",
+        "score": 3,
+        "reasons": ["reasoning(prove,step-by-step)+2", "math+1"],
+    }
+
+
+def test_provider_status_and_reset_are_admin_protected(admin_client):
+    client, _, _ = admin_client
+    gateway_router = main.app.state.router
+    breaker = gateway_router.breakers.get("test-provider")
+    for _ in range(breaker.failure_threshold):
+        breaker.record_failure()
+    gateway_router.executor.penalty["mock-fast"] = (
+        gateway_router.executor.clock() + 10
+    )
+
+    status = client.get("/admin/providers", headers=HEADERS)
+
+    assert status.status_code == 200
+    assert status.json()["breakers"]["test-provider"]["state"] == "open"
+    assert status.json()["penalties"]["mock-fast"] > 0
+
+    reset = client.post(
+        "/admin/providers/test-provider/reset",
+        headers=HEADERS,
+    )
+
+    assert reset.status_code == 200
+    assert reset.json() == {"ok": True}
+    assert breaker.snapshot()["state"] == "closed"
+    assert "mock-fast" not in gateway_router.executor.penalty
+    assert (
+        client.post("/admin/providers/missing/reset", headers=HEADERS).status_code
+        == 404
+    )
 
 
 def test_non_ascii_invalid_admin_token_is_rejected(monkeypatch):

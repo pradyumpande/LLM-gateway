@@ -11,7 +11,7 @@ models:
   mock-fast: {provider: mock-a, model_id: mock-1}
 
 routing:
-  strong_threshold: 3
+  strong_threshold: 1
   tiers:
     cheap: [cheap-a, cheap-b]
     strong: [strong-b, strong-c]
