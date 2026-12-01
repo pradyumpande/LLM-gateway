@@ -54,6 +54,7 @@ def test_settings_reads_routing_options_and_resolves_models_config_path(tmp_path
         "REQUEST_DEADLINE_S=45\n"
         "PROVIDER_CALL_TIMEOUT_S=30\n"
         "STREAM_FIRST_CHUNK_TIMEOUT_S=15\n"
+        "HEDGE_DEFAULT_DELAY_S=1.5\n"
         "MAX_ATTEMPTS_PER_CANDIDATE=2\n"
         "RETRY_BACKOFF_BASE_S=0.25\n"
         "RETRY_BACKOFF_CAP_S=2.0\n"
@@ -72,6 +73,7 @@ def test_settings_reads_routing_options_and_resolves_models_config_path(tmp_path
     assert settings.request_deadline_s == 45
     assert settings.provider_call_timeout_s == 30
     assert settings.stream_first_chunk_timeout_s == 15
+    assert settings.hedge_default_delay_s == 1.5
     assert settings.max_attempts_per_candidate == 2
     assert settings.retry_backoff_base_s == 0.25
     assert settings.retry_backoff_cap_s == 2.0

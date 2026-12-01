@@ -447,6 +447,11 @@ async def chat_completions(
             plan.candidates,
             lambda candidate, timeout: router.chat(candidate, payload, timeout),
             time.monotonic() + settings.request_deadline_s,
+            hedge=(
+                not req.stream
+                and request.headers.get("x-latency-critical", "").strip().lower()
+                == "true"
+            ),
         )
     except ProviderError as exc:
         return _finish_chat_response(

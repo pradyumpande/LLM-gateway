@@ -73,6 +73,16 @@ make provider A return injected 503 errors, then restore it with
 `{"fail_rate":0}`. Streaming supports `stream_options.include_usage`; set
 `stream_fail_after` through `/_control` to inject a mid-stream abort.
 
+Run the end-to-end breaker and routing scenarios with
+`.\.venv313\Scripts\python.exe scripts\chaos_test.py`. The script provisions a
+test team and key through the admin API, exercises the mock failure controls,
+deactivates the generated key, and restores mock controls and breakers when it
+exits. Configure
+`MODELS_CONFIG_PATH=config/models.mock.yaml`,
+`BREAKER_COOLDOWN_S=10`, and `BREAKER_FAILURE_THRESHOLD=5` on the gateway.
+For the optional timeout case, also set `PROVIDER_CALL_TIMEOUT_S=2` and run
+`.\.venv313\Scripts\python.exe scripts\chaos_test.py --timeout-check`.
+
 ### Provider circuit breakers
 
 `app/router/breaker.py` provides a synchronous circuit breaker and an in-memory
@@ -96,6 +106,13 @@ Cancellation releases a half-open probe before propagating. The gateway router
 selects candidates from `auto`, a configured tier, or a pinned alias, then
 reports the actual responding alias, provider, tier, fallback chain, attempt
 count, cost, and whether token usage was estimated in response headers.
+
+Latency-critical non-streaming requests may opt into hedging with
+`X-Latency-Critical: true`. After the primary provider's recent successful p95
+latency (or `HEDGE_DEFAULT_DELAY_S`, default 1.5 seconds, before 20 samples),
+the gateway concurrently tries the next candidate and uses the first successful
+response. The losing call is cancelled and awaited; only the winner is billed.
+Hedging is disabled by default and is never applied to streams.
 
 Authenticated `GET /v1/models` lists `auto`, configured tiers, and available
 aliases. Admins can inspect breaker state and active alias penalties with

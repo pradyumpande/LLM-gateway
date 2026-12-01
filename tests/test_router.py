@@ -19,6 +19,7 @@ def _settings():
         breaker_max_cooldown_s=300,
         provider_call_timeout_s=30,
         stream_first_chunk_timeout_s=15,
+        hedge_default_delay_s=1.5,
         max_attempts_per_candidate=2,
         retry_backoff_base_s=0.25,
         retry_backoff_cap_s=2,

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import threading
+import time
 import uuid
 from decimal import Decimal
 from pathlib import Path
@@ -42,6 +43,7 @@ def mock_external_services(monkeypatch):
             request_deadline_s=45,
             provider_call_timeout_s=30,
             stream_first_chunk_timeout_s=15,
+            hedge_default_delay_s=1.5,
             max_attempts_per_candidate=2,
             retry_backoff_base_s=0,
             retry_backoff_cap_s=0,
@@ -947,6 +949,96 @@ def test_mock_config_missing_usage_is_estimated(monkeypatch):
     assert response.headers["x-cost"] == "0.003000"
 
 
+def test_latency_critical_request_hedges_and_bills_only_the_winner(monkeypatch):
+    _use_mock_models_config(monkeypatch)
+    calls = []
+    active_calls = 0
+    loser_cancelled = asyncio.Event()
+
+    async def fake_chat(provider, payload, model_id, timeout):
+        nonlocal active_calls
+        alias = _model_alias(model_id)
+        active_calls += 1
+        calls.append(alias)
+        try:
+            if alias == "cheap-a":
+                try:
+                    await asyncio.sleep(0.8)
+                except asyncio.CancelledError:
+                    loser_cancelled.set()
+                    raise
+            else:
+                await asyncio.sleep(0.01)
+            return _completion(alias)
+        finally:
+            active_calls -= 1
+
+    monkeypatch.setattr(OpenAICompatProvider, "chat", fake_chat)
+
+    def configure_app(app):
+        app.state.router.executor.hedge_default_delay_s = 0.03
+
+    started = time.perf_counter()
+    response = run_request(
+        "POST",
+        "/v1/chat/completions",
+        json={
+            "model": "cheap",
+            "messages": [{"role": "user", "content": "latency-critical"}],
+        },
+        headers={
+            "Cache-Control": "no-store",
+            "X-Latency-Critical": "true",
+        },
+        configure_app=configure_app,
+    )
+    elapsed = time.perf_counter() - started
+
+    assert response.status_code == 200
+    assert response.headers["x-model"] == "cheap-b"
+    assert response.json()["choices"][0]["message"]["content"] == "cheap-b"
+    assert calls == ["cheap-a", "cheap-b"]
+    assert loser_cancelled.is_set()
+    assert active_calls == 0
+    assert elapsed < 0.7
+    main.record_spend.assert_awaited_once()
+
+
+def test_non_latency_critical_request_remains_sequential(monkeypatch):
+    _use_mock_models_config(monkeypatch)
+    calls = []
+
+    async def fake_chat(provider, payload, model_id, timeout):
+        alias = _model_alias(model_id)
+        calls.append(alias)
+        if alias == "cheap-a":
+            await asyncio.sleep(0.08)
+        return _completion(alias)
+
+    monkeypatch.setattr(OpenAICompatProvider, "chat", fake_chat)
+
+    def configure_app(app):
+        app.state.router.executor.hedge_default_delay_s = 0.01
+
+    started = time.perf_counter()
+    response = run_request(
+        "POST",
+        "/v1/chat/completions",
+        json={
+            "model": "cheap",
+            "messages": [{"role": "user", "content": "ordinary request"}],
+        },
+        headers={"Cache-Control": "no-store"},
+        configure_app=configure_app,
+    )
+    elapsed = time.perf_counter() - started
+
+    assert response.status_code == 200
+    assert response.headers["x-model"] == "cheap-a"
+    assert calls == ["cheap-a"]
+    assert elapsed >= 0.08
+
+
 def test_streaming_with_tools_bypasses_cache(monkeypatch):
     _use_mock_models_config(monkeypatch)
 
@@ -970,6 +1062,9 @@ def test_streaming_with_tools_bypasses_cache(monkeypatch):
         )
 
     spend = AsyncMock()
+    hedged = AsyncMock(
+        side_effect=AssertionError("Streaming requests must never hedge")
+    )
     monkeypatch.setattr(OpenAICompatProvider, "open_stream", fake_open_stream)
     monkeypatch.setattr("app.router.streaming.cost_usd", _test_cost)
     monkeypatch.setattr("app.router.streaming.record_spend", spend)
@@ -977,17 +1072,24 @@ def test_streaming_with_tools_bypasses_cache(monkeypatch):
         "POST",
         "/v1/chat/completions",
         json={
-            "model": "cheap-a",
+            "model": "cheap",
             "messages": [{"role": "user", "content": "hello"}],
             "stream": True,
             "tools": [{"type": "function"}],
         },
+        headers={"X-Latency-Critical": "true"},
+        configure_app=lambda app: setattr(
+            app.state.router.executor,
+            "hedged",
+            hedged,
+        ),
     )
 
     assert response.status_code == 200
     assert response.headers["x-cache"] == "BYPASS"
     assert response.headers["x-cache-bypass"] == "stream"
     spend.assert_awaited_once()
+    hedged.assert_not_awaited()
 
 
 def test_unknown_model_is_rejected_before_cache_lookup(monkeypatch):

@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     request_deadline_s: float = Field(default=45, gt=0)
     provider_call_timeout_s: float = Field(default=30, gt=0)
     stream_first_chunk_timeout_s: float = Field(default=15, gt=0)
+    hedge_default_delay_s: float = Field(default=1.5, gt=0)
     max_attempts_per_candidate: int = Field(default=2, gt=0)
     retry_backoff_base_s: float = Field(default=0.25, ge=0)
     retry_backoff_cap_s: float = Field(default=2.0, ge=0)

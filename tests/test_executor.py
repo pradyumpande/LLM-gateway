@@ -1,4 +1,6 @@
 import asyncio
+from collections import deque
+import time
 
 import pytest
 
@@ -231,6 +233,143 @@ def test_retry_after_is_the_nearest_candidate_recovery_delay():
     executor.penalty["b"] = clock() + 4.2
 
     assert executor._min_retry_after(["a", "b"]) == 5
+
+
+def test_hedge_delay_uses_primary_provider_p95_after_twenty_successes():
+    clock = FakeClock()
+    executor, _ = _executor(clock)
+
+    assert executor._hedge_delay("provider-a") == 1.5
+    executor.latencies["provider-a"] = deque(
+        (sample / 10 for sample in range(1, 21)),
+        maxlen=200,
+    )
+    assert executor._hedge_delay("provider-a") == 1.9
+    executor.latencies["provider-a"].extend(sample / 10 for sample in range(21, 222))
+    assert len(executor.latencies["provider-a"]) == 200
+    assert executor._hedge_delay("provider-a") >= 0.3
+
+
+@pytest.mark.asyncio
+async def test_hedge_returns_fast_success_and_awaits_cancelled_loser():
+    clock = FakeClock()
+    executor, breakers = _executor(clock, aliases={"a": "provider-a", "b": "provider-b"})
+    executor.hedge_default_delay_s = 0.02
+    loser_cancelled = asyncio.Event()
+
+    async def call(alias: str, timeout: float):
+        if alias == "a":
+            try:
+                await asyncio.sleep(0.3)
+            except asyncio.CancelledError:
+                loser_cancelled.set()
+                raise
+        else:
+            await asyncio.sleep(0.01)
+        return {"alias": alias}
+
+    started = time.perf_counter()
+    alias, result, attempts = await executor.run(
+        ["a", "b"],
+        call,
+        deadline=10,
+        hedge=True,
+    )
+    elapsed = time.perf_counter() - started
+
+    assert (alias, result) == ("b", {"alias": "b"})
+    assert [attempt.alias for attempt in attempts] == ["b"]
+    assert elapsed < 0.2
+    assert loser_cancelled.is_set()
+    assert breakers.get("provider-a").stats["failure"] == 0
+    assert breakers.get("provider-b").stats["success"] == 1
+    assert not [
+        task
+        for task in asyncio.all_tasks()
+        if task is not asyncio.current_task()
+        and task.get_name().startswith("gateway-hedge-")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fast_primary_success_does_not_start_hedge():
+    clock = FakeClock()
+    executor, _ = _executor(clock, aliases={"a": "provider-a", "b": "provider-b"})
+    executor.hedge_default_delay_s = 0.2
+    calls = []
+
+    async def call(alias: str, timeout: float):
+        calls.append(alias)
+        return {"alias": alias}
+
+    result = await executor.run(["a", "b"], call, deadline=10, hedge=True)
+
+    assert result[:2] == ("a", {"alias": "a"})
+    assert calls == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_instant_primary_failure_still_falls_back_to_second_candidate():
+    clock = FakeClock()
+    executor, _ = _executor(
+        clock,
+        aliases={"a": "provider-a", "b": "provider-b"},
+        backoff_base=0,
+        backoff_cap=0,
+    )
+    executor.hedge_default_delay_s = 0.2
+    calls = []
+
+    async def call(alias: str, timeout: float):
+        calls.append(alias)
+        if alias == "a":
+            raise ProviderError(503, "unavailable", True)
+        return {"alias": alias}
+
+    alias, result, attempts = await executor.run(
+        ["a", "b"],
+        call,
+        deadline=10,
+        hedge=True,
+    )
+
+    assert (alias, result) == ("b", {"alias": "b"})
+    assert calls == ["a", "a", "b"]
+    assert [attempt.outcome for attempt in attempts] == ["error", "error", "ok"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_initial_hedge_wait_cleans_up_provider_task():
+    clock = FakeClock()
+    executor, breakers = _executor(clock, aliases={"a": "provider-a", "b": "provider-b"})
+    executor.hedge_default_delay_s = 1
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def call(alias: str, timeout: float):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    task = asyncio.create_task(
+        executor.run(["a", "b"], call, deadline=10, hedge=True)
+    )
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cancelled.is_set()
+    assert breakers.get("provider-a").stats["failure"] == 0
+    assert not [
+        pending
+        for pending in asyncio.all_tasks()
+        if pending is not asyncio.current_task()
+        and pending.get_name().startswith("gateway-hedge-")
+    ]
 
 
 @pytest.mark.asyncio

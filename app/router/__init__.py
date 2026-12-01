@@ -59,6 +59,7 @@ class Router:
             penalty_default=settings.penalty_default_s,
             penalty_max=settings.penalty_max_s,
             penalty_404=settings.penalty_model_not_found_s,
+            hedge_default_delay_s=settings.hedge_default_delay_s,
         )
 
     def plan(self, payload: dict[str, Any]) -> RoutePlan:
