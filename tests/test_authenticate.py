@@ -33,6 +33,10 @@ def _configure_auth_dependencies(monkeypatch, *, auth_row):
             usage_queue_max=100,
             usage_batch_size=10,
             usage_flush_interval_s=0.1,
+            audit_queue_max=100,
+            output_rules_path="config/output_rules.yaml",
+            output_scan_max_chars=200_000,
+            output_replacement_text="withheld",
             redis_url="redis://test",
             models_config_path="config/models.yaml",
             request_deadline_s=45,
@@ -208,5 +212,6 @@ def test_valid_key_authenticates_caches_context_and_proceeds(monkeypatch):
         "burst": 10,
         "budget_usd": "5",
         "pii_action": "mask",
+        "output_action": "flag",
     }
     assert redis.set.await_args.kwargs == {"ex": 60}

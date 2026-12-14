@@ -17,7 +17,7 @@ from qdrant_client import AsyncQdrantClient
 
 from app import db, redis_client
 from app.admin.routes import router as admin_router
-from app.audit import audit
+from app.audit import AuditWriter, audit, set_writer
 from app.auth import AuthContext, authenticate
 from app.budget import check_budget, current_month, record_spend, reseed_spend
 from app.cache.embedder import FastEmbedEmbedder
@@ -30,6 +30,7 @@ from app.config import (
     validate_config,
 )
 from app.errors import OpenAIAPIError, openai_error
+from app.guardrails.output import apply_output_policy, load_output_rules
 from app.guardrails.pii import build_analyzer
 from app.middleware import ObservabilityMiddleware
 from app.guardrails.pipeline import run_input_guardrails
@@ -85,22 +86,25 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             if configured_key is not None:
                 provider_env[provider.api_key_env] = configured_key
     models_config = validate_config(models_config, provider_env)
+    output_rules = load_output_rules(settings.output_rules_path)
 
     # Everything registered on the stack is closed in reverse order on shutdown,
     # even if startup fails halfway. Resulting shutdown order:
     #   stream finalizers -> cache cleanup -> qdrant -> usage writer
-    #   -> log pool -> redis -> main db pool -> http client
+    #   -> audit writer -> log pool -> redis -> main db pool -> http client
     async with AsyncExitStack() as stack:
         client = await stack.enter_async_context(httpx.AsyncClient())
         app.state.http_client = client
         app.state.db = None
         app.state.log_pool = None
         app.state.usage = None
+        app.state.audit = None
         app.state.redis = None
         app.state.analyzer = None
         app.state.cache = None
         app.state.settings = settings
         app.state.models_config = models_config
+        app.state.output_rules = output_rules
         app.state.router = Router(
             models_config,
             settings,
@@ -120,9 +124,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         except Exception:
             logger.error("Spend reseed failed; counters start from Redis as-is", exc_info=True)
 
-        # Separate small pool for background writes (usage now, audit later).
+        # Separate small pool for background writes (usage + audit), so slow log
+        # inserts can never starve auth/budget queries of connections.
         log_pool = await db.create_log_pool(settings.database_url, settings.log_pool_max)
         stack.push_async_callback(log_pool.close)
+        audit_writer = AuditWriter(log_pool, settings)
+        audit_writer.start()
+        set_writer(audit_writer)
+        stack.callback(set_writer, None)
+        stack.push_async_callback(audit_writer.stop, 10)  # runs after usage.stop
         usage = UsageLogger(log_pool, settings)
         usage.start()
         stack.push_async_callback(usage.stop, 10)
@@ -137,6 +147,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         app.state.db = db_pool
         app.state.log_pool = log_pool
         app.state.usage = usage
+        app.state.audit = audit_writer
         app.state.redis = redis_connection
         app.state.analyzer = analyzer
         embedder = await asyncio.to_thread(
@@ -293,6 +304,21 @@ async def chat_completions(
                 "Monthly budget exceeded for this team.",
                 "budget_error",
                 "budget_exceeded",
+            ),
+            response,
+            auth,
+            req.model,
+        )
+
+    # Streamed bytes can't be taken back, so teams whose policy rewrites output
+    # may not stream (otherwise stream:true would bypass the scan).
+    if req.stream and auth.output_action in ("redact", "replace"):
+        return _finish_chat_response(
+            openai_error(
+                400,
+                "This team's output policy requires non-streaming responses.",
+                "invalid_request_error",
+                "streaming_disabled_by_policy",
             ),
             response,
             auth,
@@ -534,15 +560,39 @@ async def chat_completions(
     st.route_tier = plan.tier
     st.route_score = plan.score
     st.route_reasons = plan.reasons
-    background_tasks.add_task(
-        cache.store,
-        info,
-        lookup.vector,
-        result,
-        float(cost),
-        alias,
-        provider,
-    )
+
+    # Output guardrail. Spend was already recorded: the provider is paid regardless.
+    findings: dict[str, int] = {}
+    if auth.output_action != "off":
+        result, taken, findings = await asyncio.to_thread(
+            apply_output_policy,
+            result,
+            auth.output_action,
+            request.app.state.analyzer,
+            request.app.state.output_rules,
+            settings,
+        )
+        st.output_action = taken  # none | flagged | redacted | replaced
+        if taken != "none":
+            response.headers["X-Output-Guardrail"] = taken
+            await audit(
+                None,
+                f"team:{auth.team_id}",
+                "output_guardrail",
+                {"action": taken, "findings": findings, "request_id": st.request_id},
+            )
+
+    # Only clean responses are cached; cache hits are not re-scanned.
+    if not findings:
+        background_tasks.add_task(
+            cache.store,
+            info,
+            lookup.vector,
+            result,
+            float(cost),
+            alias,
+            provider,
+        )
     headers = dict(response.headers)
     headers.update(
         {

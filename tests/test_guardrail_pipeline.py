@@ -1,5 +1,4 @@
 import asyncio
-import json
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -185,7 +184,10 @@ def test_log_only_returns_original_payload_and_counts_detection():
     assert result.pii_total == 1
 
 
-def test_audit_serializes_details_as_json_for_jsonb():
+def test_audit_queues_details_through_the_writer(monkeypatch):
+    queued = []
+    writer = SimpleNamespace(log=lambda *args: queued.append(args))
+    monkeypatch.setattr("app.audit._writer", writer)
     database = SimpleNamespace(execute=AsyncMock())
     details = {
         "code": "pii_detected",
@@ -195,12 +197,5 @@ def test_audit_serializes_details_as_json_for_jsonb():
 
     asyncio.run(audit(database, "team:6", "guardrail_block", details))
 
-    query, actor, event, encoded_details = database.execute.await_args.args
-    assert "VALUES ($1, $2, $3::jsonb)" in query
-    assert actor == "team:6"
-    assert event == "guardrail_block"
-    assert json.loads(encoded_details) == {
-        "code": "pii_detected",
-        "pii": {"EMAIL_ADDRESS": 1},
-        "injection_rules": [],
-    }
+    database.execute.assert_not_awaited()
+    assert queued == [("team:6", "guardrail_block", details)]

@@ -1,8 +1,8 @@
-import json
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Optional
 
+from app.audit import audit
 from app.auth import AuthContext
 
 
@@ -26,9 +26,22 @@ async def check_budget(
     ctx: AuthContext,
     month: Optional[str] = None,
 ) -> tuple[bool, str, float]:
+    month = month or current_month()
     key = spend_key(ctx.team_id, month)
     spent = float(await redis.get(key) or 0)
-    return spent < float(ctx.budget_usd), key, spent
+    available = spent < float(ctx.budget_usd)
+    if not available:
+        # At most one audit row per team per hour, not one per rejected request.
+        if await redis.set(
+            f"alert:budget_exceeded:{ctx.team_id}:{month}", 1, nx=True, ex=3600
+        ):
+            await audit(
+                None,
+                f"team:{ctx.team_id}",
+                "budget_exceeded",
+                {"budget_usd": str(ctx.budget_usd), "spent_usd": f"{spent:.6f}"},
+            )
+    return available, key, spent
 
 
 async def record_spend(
@@ -45,35 +58,24 @@ async def record_spend(
     await redis.expire(key, _SPEND_TTL_SECONDS)
 
     if new_spend >= float(ctx.budget_usd) * 0.8:
-        warning_key = alert_key(ctx.team_id, month)
         alert_created = await redis.set(
-            warning_key,
+            alert_key(ctx.team_id, month),
             "1",
             nx=True,
             ex=_SPEND_TTL_SECONDS,
         )
         if alert_created:
-            details = json.dumps(
+            await audit(
+                db,
+                f"team:{ctx.team_id}",
+                "budget_80_percent",
                 {
                     "team_id": ctx.team_id,
                     "month": month,
-                    "spend_usd": new_spend,
+                    "spend_usd": f"{new_spend:.6f}",
                     "budget_usd": str(ctx.budget_usd),
-                }
+                },
             )
-            try:
-                await db.execute(
-                    """
-                    INSERT INTO audit_log (actor, event, details)
-                    VALUES ($1, $2, $3::jsonb)
-                    """,
-                    f"team:{ctx.team_id}",
-                    "budget_80_percent",
-                    details,
-                )
-            except Exception:
-                await redis.delete(warning_key)
-                raise
 
     return new_spend
 

@@ -30,6 +30,9 @@ LABELS = {
     "IN_PAN": "PAN",
     "CREDIT_CARD": "CARD",
     "PERSON": "PERSON",
+    # output guardrail span types
+    "SECRET": "SECRET",
+    "BLOCKED": "REMOVED",
 }
 
 @dataclass

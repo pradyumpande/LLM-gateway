@@ -150,6 +150,9 @@ async def chat(request: Request):
     print(f"[mock-{NAME}] model={body.get('model')} last user message: {last}")
 
     reply = f"[{NAME}] Mock reply to: {last}"
+    if "[[leak]]" in last:  # misbehave on purpose, to exercise the output guardrail
+        # AWS's documented fake example key, split so secret scanners ignore the repo.
+        reply += " Contact raj.kumar@example.com or +91 98765 43210, key " + "AKIA" + "IOSFODNN7EXAMPLE"
     prompt = " ".join(text_of(message) for message in messages if isinstance(message, dict))
     usage = {
         "prompt_tokens": tokens(prompt),

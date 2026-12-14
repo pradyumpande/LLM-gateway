@@ -39,6 +39,10 @@ def admin_client(monkeypatch):
             usage_queue_max=100,
             usage_batch_size=10,
             usage_flush_interval_s=0.1,
+            audit_queue_max=100,
+            output_rules_path="config/output_rules.yaml",
+            output_scan_max_chars=200_000,
+            output_replacement_text="withheld",
             redis_url="redis://test",
             models_config_path="config/models.yaml",
             request_deadline_s=45,
@@ -126,6 +130,7 @@ def admin_client(monkeypatch):
         lambda: SimpleNamespace(admin_token=ADMIN_TOKEN),
     )
 
+    monkeypatch.setattr(admin_routes, "audit_now", AsyncMock())
     with TestClient(main.app) as client:
         database.fetch.reset_mock()  # ignore the startup spend reseed
         yield client, database, redis
@@ -151,7 +156,7 @@ def test_logging_stats_reports_writer_counters(admin_client):
 
     assert response.status_code == 200
     body = response.json()
-    assert body["audit"] is None
+    assert body["audit"]["healthy"] is True
     assert body["usage"] == {
         "queue_depth": 0,
         "written": 0,
@@ -274,9 +279,9 @@ def test_create_team_uses_parameterized_insert(admin_client):
     assert response.status_code == 200
     assert response.json()["name"] == "search-team"
     query, *values = database.fetchrow.await_args.args
-    assert "VALUES ($1, $2, $3, $4, $5)" in query
+    assert "VALUES ($1, $2, $3, $4, $5, $6)" in query
     assert "search-team" not in query
-    assert values == ["search-team", Decimal("5"), 60, 10, "mask"]
+    assert values == ["search-team", Decimal("5"), 60, 10, "mask", "flag"]
 
 
 def test_create_team_duplicate_name_returns_409(admin_client):
@@ -351,7 +356,7 @@ def test_patch_team_and_list_teams(admin_client):
     assert "WHERE id = $1" in query
     assert "search-team" not in query
     assert "pii_action = COALESCE($5, pii_action)" in query
-    assert values == [7, Decimal("8"), 90, 12, "log_only"]
+    assert values == [7, Decimal("8"), 90, 12, "log_only", None]
     redis.delete.assert_awaited_once_with(
         "auth:cached-hash-one",
         "auth:cached-hash-two",
@@ -401,7 +406,12 @@ def test_create_team_key_returns_secret_once_and_stores_only_hash(admin_client, 
 
 def test_delete_key_deactivates_and_invalidates_redis_cache(admin_client):
     client, database, redis = admin_client
-    database.fetchrow.return_value = {"id": 3, "key_hash": "hashed-key"}
+    database.fetchrow.return_value = {
+        "id": 3,
+        "team_id": 7,
+        "key_prefix": "gw_abc",
+        "key_hash": "hashed-key",
+    }
 
     response = client.delete("/admin/keys/3", headers=HEADERS)
 
@@ -412,6 +422,9 @@ def test_delete_key_deactivates_and_invalidates_redis_cache(admin_client):
     assert "WHERE id = $1" in query
     assert values == [3]
     redis.delete.assert_awaited_once_with("auth:hashed-key")
+    admin_routes.audit_now.assert_awaited_once_with(
+        "admin", "key_revoked", {"key_id": 3, "team_id": 7, "prefix": "gw_abc"}
+    )
 
 
 def test_purge_cache_requires_scope_and_deletes_team_entries(admin_client):

@@ -151,7 +151,7 @@ async def test_authentication_with_redis_and_immediate_key_revocation(live_redis
                     "budget_usd": Decimal("1"),
                     "pii_action": "mask",
                 },
-                {"id": 99, "key_hash": hashed_key},
+                {"id": 99, "team_id": 88, "key_prefix": "gw_int", "key_hash": hashed_key},
                 None,
             ]
         )
@@ -218,6 +218,10 @@ async def test_mock_fast_budget_rejects_after_first_success(
             usage_queue_max=100,
             usage_batch_size=10,
             usage_flush_interval_s=0.1,
+            audit_queue_max=100,
+            output_rules_path="config/output_rules.yaml",
+            output_scan_max_chars=200_000,
+            output_replacement_text="withheld",
             redis_url=redis_url,
             models_config_path="config/models.yaml",
             request_deadline_s=45,

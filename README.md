@@ -445,3 +445,81 @@ The cache currently shares Redis with budgets and rate limits. Do not apply an
 gateway state unrelated to caching. Production should use a separate cache
 Redis; the planned consistent-hashing cache distribution builds on that
 separation.
+
+### Usage log and audit log
+
+Every `/v1` request becomes one `usage_logs` row (IDs, aliases, token counts,
+cost, latency, flags; never prompt or response text). Rows are written in the
+background in batches, so the request path never waits on Postgres. Counters
+(queued, written, dropped, lost) are at `GET /admin/logging`.
+
+Monthly spend counters live in Redis and are rebuilt from `usage_logs` at
+startup or with `POST /admin/spend/reseed`. Rows still queued or dropped are
+not counted, so **budgets are soft limits**.
+
+`audit_log` is append-only (database triggers) and hash-chained: each row
+stores the SHA-256 of the previous row's hash plus its own canonical content.
+
+```powershell
+# list recent events and verify the chain
+Invoke-RestMethod "http://127.0.0.1:8000/admin/audit?limit=10" -Headers @{"X-Admin-Token"=$env:ADMIN_TOKEN}
+Invoke-RestMethod "http://127.0.0.1:8000/admin/audit/verify" -Headers @{"X-Admin-Token"=$env:ADMIN_TOKEN}
+```
+
+Events: `team_created`, `team_updated`, `key_created`, `key_revoked`,
+`cache_purged` (admin actions, written synchronously), and `guardrail_block`,
+`budget_80_percent`, `budget_exceeded` (request path, queued; `budget_exceeded`
+at most once per team per hour).
+
+Limits:
+
+- **Tail truncation is not detectable by the chain alone.** Deleting the newest
+  rows leaves a valid, shorter chain. Save `head_hash` from `/admin/audit/verify`
+  outside the database (the anchor) and compare it later.
+- **The table owner can drop the triggers.** The gateway connects as the table
+  owner. In production, write through a separate database role that has
+  INSERT/SELECT only (no UPDATE, DELETE, TRUNCATE or ownership).
+- **Admin audit writes happen after the action.** If the audit write fails, an
+  ERROR is logged and the action is *not* undone. The stricter alternative is to
+  write the action and its audit row in one transaction.
+- **Queued events can be lost** if the gateway is killed before the queue
+  flushes, or dropped if the queue is full; both are counted in `/admin/logging`.
+- **Content:** audit rows hold types, rule names, counts, IDs and key prefixes
+  only, never matched PII values or API keys.
+
+### Output guardrail
+
+Each team has an `output_action` (default `flag`), set with
+`PATCH /admin/teams/{id}` (or at creation):
+
+| Action | On a finding |
+|---|---|
+| `off` | no scanning |
+| `flag` | response unchanged; `X-Output-Guardrail: flagged`, usage row `output_action='flagged'`, `output_guardrail` audit event |
+| `redact` | sensitive spans replaced with placeholders (`<EMAIL_1>`, `<PHONE_1>`, `<SECRET_1>`, `<REMOVED_1>`) |
+| `replace` | whole response replaced with `OUTPUT_REPLACEMENT_TEXT` |
+
+What is scanned: `choices[*].message.content` of non-streaming responses, for
+PII (same entity types as the input side), common secret formats (AWS, GitHub,
+Slack, Google, JWT, private keys, `sk-`/`gsk_`/`gw_` API keys) and the
+blocklist in `config/output_rules.yaml`. Text longer than `OUTPUT_SCAN_MAX_CHARS`
+is not scanned and is reported as `UNSCANNABLE:too_long`; `redact` then
+replaces it (fail closed).
+
+Rules:
+
+- Responses with any finding are **not cached**. Cache hits are not re-scanned,
+  so changing a team's `output_action` purges that team's cache.
+- Spend is recorded as normal: the provider was paid regardless.
+- Findings are logged as types and counts only, never the matched values.
+
+Gaps (by design, know them):
+
+- **Streaming is not scanned.** Streamed bytes can't be taken back, so `redact`
+  and `replace` teams get `400 streaming_disabled_by_policy` for `stream: true`
+  (otherwise streaming would bypass the scan). `flag` teams may stream, unscanned.
+- **Tool-call arguments are not scanned**, only message content.
+- **The blocklist is a coarse regex filter.** It cannot understand context
+  ("stupid mistake" vs an insult). A classifier model is the upgrade. Keep
+  patterns simple and bounded (no nested quantifiers): a catastrophic regex can
+  freeze a worker thread. Invalid patterns fail at startup.

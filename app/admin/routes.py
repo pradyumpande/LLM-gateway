@@ -1,3 +1,4 @@
+import json
 import secrets
 from decimal import Decimal
 from typing import Literal, Optional
@@ -6,8 +7,10 @@ import asyncpg
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from app.audit import audit_now, verify_chain
 from app.auth import generate_key, hash_key, key_prefix
 from app.budget import reseed_spend
+from app.cache.service import purge_team_cache
 from app.config import Settings
 from app.router.classifier import classify_request
 
@@ -29,6 +32,16 @@ def require_admin_token(
 
 
 PiiAction = Literal["mask", "block", "log_only"]
+OutputAction = Literal["off", "flag", "redact", "replace"]
+
+# Audit actor for admin endpoints. There is one shared admin token, so all
+# admin actions share one identity.
+ADMIN_ACTOR = "admin"
+
+
+def _as_strings(values: dict) -> dict[str, str]:
+    """Audit details as strings: exact (no float re-formatting) and hash-stable."""
+    return {name: str(value) for name, value in values.items()}
 
 
 class TeamCreate(BaseModel):
@@ -37,6 +50,7 @@ class TeamCreate(BaseModel):
     rate_limit_rpm: int = Field(gt=0)
     burst: int = Field(gt=0)
     pii_action: PiiAction = "mask"
+    output_action: OutputAction = "flag"
 
 
 class TeamUpdate(BaseModel):
@@ -44,6 +58,7 @@ class TeamUpdate(BaseModel):
     rate_limit_rpm: Optional[int] = Field(default=None, gt=0)
     burst: Optional[int] = Field(default=None, gt=0)
     pii_action: Optional[PiiAction] = None
+    output_action: Optional[OutputAction] = None
 
 
 router = APIRouter(
@@ -99,11 +114,42 @@ async def logging_stats(request: Request) -> dict:
     """Health of the background writers: queue depth, written/dropped/lost counts."""
     state = request.app.state
     usage = getattr(state, "usage", None)
-    audit = getattr(state, "audit", None)  # audit writer arrives in Step 5
+    audit = getattr(state, "audit", None)
     return {
         "usage": usage.stats() if usage is not None else None,
         "audit": audit.stats() if audit is not None else None,
     }
+
+
+@router.get("/audit/verify")
+async def audit_verify(request: Request) -> dict:
+    """Walk the hash chain. Save head_hash outside the DB as your anchor."""
+    return await verify_chain(request.app.state.log_pool)
+
+
+@router.get("/audit")
+async def audit_list(
+    request: Request,
+    limit: int = 50,
+    event: Optional[str] = None,
+) -> list[dict]:
+    limit = min(max(limit, 1), 500)
+    rows = await request.app.state.log_pool.fetch(
+        "SELECT id, ts, actor, event, details FROM audit_log "
+        "WHERE ($1::text IS NULL OR event = $1) ORDER BY id DESC LIMIT $2",
+        event,
+        limit,
+    )
+    return [
+        {
+            "id": r["id"],
+            "ts": r["ts"].isoformat(),
+            "actor": r["actor"],
+            "event": r["event"],
+            "details": json.loads(r["details"]),
+        }
+        for r in rows
+    ]
 
 
 @router.post("/spend/reseed")
@@ -119,22 +165,29 @@ async def create_team(team: TeamCreate, request: Request) -> dict:
         row = await request.app.state.db.fetchrow(
             """
             INSERT INTO teams
-                (name, monthly_budget_usd, rate_limit_rpm, burst, pii_action)
-            VALUES ($1, $2, $3, $4, $5)
+                (name, monthly_budget_usd, rate_limit_rpm, burst, pii_action,
+                 output_action)
+            VALUES ($1, $2, $3, $4, $5, $6)
             RETURNING id, name, monthly_budget_usd, rate_limit_rpm, burst,
-                      pii_action, created_at
+                      pii_action, output_action, created_at
             """,
             team.name,
             team.monthly_budget_usd,
             team.rate_limit_rpm,
             team.burst,
             team.pii_action,
+            team.output_action,
         )
     except asyncpg.UniqueViolationError as exc:
         raise HTTPException(
             status_code=409,
             detail=f"Team {team.name!r} already exists.",
         ) from exc
+    await audit_now(
+        ADMIN_ACTOR,
+        "team_created",
+        {"team_id": row["id"], **_as_strings(team.model_dump())},
+    )
     return dict(row)
 
 
@@ -144,15 +197,7 @@ async def update_team(
     team: TeamUpdate,
     request: Request,
 ) -> dict:
-    if all(
-        value is None
-        for value in (
-            team.monthly_budget_usd,
-            team.rate_limit_rpm,
-            team.burst,
-            team.pii_action,
-        )
-    ):
+    if not team.model_dump(exclude_none=True):
         raise HTTPException(status_code=422, detail="Provide at least one field to update.")
 
     row = await request.app.state.db.fetchrow(
@@ -161,16 +206,18 @@ async def update_team(
         SET monthly_budget_usd = COALESCE($2, monthly_budget_usd),
             rate_limit_rpm = COALESCE($3, rate_limit_rpm),
             burst = COALESCE($4, burst),
-            pii_action = COALESCE($5, pii_action)
+            pii_action = COALESCE($5, pii_action),
+            output_action = COALESCE($6, output_action)
         WHERE id = $1
         RETURNING id, name, monthly_budget_usd, rate_limit_rpm, burst,
-                  pii_action, created_at
+                  pii_action, output_action, created_at
         """,
         team_id,
         team.monthly_budget_usd,
         team.rate_limit_rpm,
         team.burst,
         team.pii_action,
+        team.output_action,
     )
     if row is None:
         raise HTTPException(status_code=404, detail="Team not found.")
@@ -182,6 +229,15 @@ async def update_team(
     cache_keys = [f"auth:{key_row['key_hash']}" for key_row in key_rows]
     if cache_keys:
         await request.app.state.redis.delete(*cache_keys)
+    if team.output_action is not None:
+        # Cached answers were stored under the old policy and cache hits are
+        # not re-scanned, so drop them.
+        await purge_team_cache(request.app, team_id)
+    await audit_now(
+        ADMIN_ACTOR,
+        "team_updated",
+        {"team_id": team_id, "changes": _as_strings(team.model_dump(exclude_none=True))},
+    )
     return dict(row)
 
 
@@ -190,7 +246,7 @@ async def list_teams(request: Request) -> list[dict]:
     rows = await request.app.state.db.fetch(
         """
         SELECT id, name, monthly_budget_usd, rate_limit_rpm, burst,
-               pii_action, created_at
+               pii_action, output_action, created_at
         FROM teams
         ORDER BY id
         """
@@ -214,6 +270,12 @@ async def create_team_key(team_id: int, request: Request) -> dict:
     )
     if row is None:
         raise HTTPException(status_code=404, detail="Team not found.")
+    # Never the key itself: id, team and the public prefix only.
+    await audit_now(
+        ADMIN_ACTOR,
+        "key_created",
+        {"key_id": row["id"], "team_id": row["team_id"], "prefix": row["key_prefix"]},
+    )
     return {**dict(row), "key": key}
 
 
@@ -224,7 +286,7 @@ async def deactivate_key(key_id: int, request: Request) -> dict[str, object]:
         UPDATE api_keys
         SET active = FALSE
         WHERE id = $1
-        RETURNING id, key_hash
+        RETURNING id, team_id, key_prefix, key_hash
         """,
         key_id,
     )
@@ -232,6 +294,11 @@ async def deactivate_key(key_id: int, request: Request) -> dict[str, object]:
         raise HTTPException(status_code=404, detail="API key not found.")
 
     await request.app.state.redis.delete(f"auth:{row['key_hash']}")
+    await audit_now(
+        ADMIN_ACTOR,
+        "key_revoked",
+        {"key_id": row["id"], "team_id": row["team_id"], "prefix": row["key_prefix"]},
+    )
     return {"id": row["id"], "active": False}
 
 
@@ -244,25 +311,28 @@ async def purge_cache(
     if team_id is None and not everything:
         raise HTTPException(400, "give team_id or everything=true")
 
-    redis = request.app.state.redis
-    cache = request.app.state.cache
-    pattern = "cache:exact:*" if everything else f"cache:exact:{team_id}:*"
-    exact_deleted = 0
-    async for key in redis.scan_iter(match=pattern, count=500):
-        exact_deleted += await redis.delete(key)
-
-    semantic_deleted: int | str = 0
-    if cache.semantic is not None:
-        if everything:
+    semantic_deleted: int | str
+    if everything:
+        redis, cache = request.app.state.redis, request.app.state.cache
+        exact_deleted = 0
+        async for key in redis.scan_iter(match="cache:exact:*", count=500):
+            exact_deleted += await redis.delete(key)
+        if cache.semantic is not None:
             await cache.semantic.purge_all()
-            semantic_deleted = "all"
-        else:
-            assert team_id is not None
-            semantic_deleted = await cache.semantic.count_team(team_id)
-            await cache.semantic.purge_team(team_id)
-    elif everything:
         semantic_deleted = "all"
+    else:
+        assert team_id is not None
+        exact_deleted, semantic_deleted = await purge_team_cache(request.app, team_id)
 
+    await audit_now(
+        ADMIN_ACTOR,
+        "cache_purged",
+        {
+            "scope": "everything" if everything else f"team:{team_id}",
+            "exact_deleted": exact_deleted,
+            "semantic_deleted": semantic_deleted,
+        },
+    )
     return {
         "exact_deleted": exact_deleted,
         "semantic_deleted": semantic_deleted,

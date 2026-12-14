@@ -221,3 +221,20 @@ async def cleanup_loop(semantic: SemanticCache, interval_s: int) -> None:
             await semantic.purge_expired()
         except Exception:
             log.warning("cache cleanup failed", exc_info=True)
+
+
+async def purge_team_cache(app: Any, team_id: int) -> tuple[int, int]:
+    """Delete one team's exact and semantic cache entries.
+
+    Returns (exact_deleted, semantic_deleted). Used by DELETE /admin/cache and
+    when a team's output policy changes (cache hits are not re-scanned).
+    """
+    redis, cache = app.state.redis, app.state.cache
+    exact = 0
+    async for key in redis.scan_iter(match=f"cache:exact:{team_id}:*", count=500):
+        exact += await redis.delete(key)
+    semantic = 0
+    if cache is not None and cache.semantic is not None:
+        semantic = await cache.semantic.count_team(team_id)
+        await cache.semantic.purge_team(team_id)
+    return exact, semantic

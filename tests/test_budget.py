@@ -1,5 +1,4 @@
 import asyncio
-import json
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -30,7 +29,9 @@ def test_check_budget_reads_monthly_team_spend():
     assert spend_key(5, "2026-11") == "spend:5:2026-11"
 
 
-def test_record_spend_increments_expires_and_audits_at_threshold():
+def test_record_spend_increments_expires_and_audits_at_threshold(monkeypatch):
+    audit = AsyncMock()
+    monkeypatch.setattr("app.budget.audit", audit)
     redis = SimpleNamespace(
         incrbyfloat=AsyncMock(return_value=8.0),
         expire=AsyncMock(return_value=True),
@@ -58,19 +59,23 @@ def test_record_spend_increments_expires_and_audits_at_threshold():
         nx=True,
         ex=40 * 24 * 60 * 60,
     )
-    query, actor, event, details = database.execute.await_args.args
-    assert "INSERT INTO audit_log" in query
-    assert actor == "team:5"
-    assert event == "budget_80_percent"
-    assert json.loads(details) == {
-        "team_id": 5,
-        "month": "2026-11",
-        "spend_usd": 8.0,
-        "budget_usd": "10",
-    }
+    database.execute.assert_not_awaited()  # queued via audit(), never inserted directly
+    audit.assert_awaited_once_with(
+        database,
+        "team:5",
+        "budget_80_percent",
+        {
+            "team_id": 5,
+            "month": "2026-11",
+            "spend_usd": "8.000000",
+            "budget_usd": "10",
+        },
+    )
 
 
-def test_record_spend_only_audits_once_when_warning_guard_exists():
+def test_record_spend_only_audits_once_when_warning_guard_exists(monkeypatch):
+    audit = AsyncMock()
+    monkeypatch.setattr("app.budget.audit", audit)
     redis = SimpleNamespace(
         incrbyfloat=AsyncMock(return_value=9.0),
         expire=AsyncMock(return_value=True),
@@ -89,7 +94,7 @@ def test_record_spend_only_audits_once_when_warning_guard_exists():
         )
     )
 
-    database.execute.assert_not_awaited()
+    audit.assert_not_awaited()
 
 
 def test_reseed_spend_rebuilds_missing_counters_without_overwriting_live_ones():
@@ -118,4 +123,37 @@ def test_reseed_spend_rebuilds_missing_counters_without_overwriting_live_ones():
     redis.set.assert_any_await(
         f"spend:6:{month}", "0.500000", nx=True, ex=40 * 24 * 60 * 60
     )
+
+
+def test_budget_exceeded_is_audited_once_per_hour(monkeypatch):
+    audit = AsyncMock()
+    monkeypatch.setattr("app.budget.audit", audit)
+    redis = SimpleNamespace(
+        get=AsyncMock(return_value="12.5"),
+        set=AsyncMock(side_effect=[True, None]),  # second call: guard already set
+    )
+
+    first = asyncio.run(check_budget(redis, _context(), "2026-11"))
+    second = asyncio.run(check_budget(redis, _context(), "2026-11"))
+
+    assert first[0] is False and second[0] is False
+    redis.set.assert_awaited_with(
+        "alert:budget_exceeded:5:2026-11", 1, nx=True, ex=3600
+    )
+    audit.assert_awaited_once_with(
+        None,
+        "team:5",
+        "budget_exceeded",
+        {"budget_usd": "10", "spent_usd": "12.500000"},
+    )
+
+
+def test_check_budget_under_limit_does_not_audit(monkeypatch):
+    audit = AsyncMock()
+    monkeypatch.setattr("app.budget.audit", audit)
+    redis = SimpleNamespace(get=AsyncMock(return_value="1"), set=AsyncMock())
+
+    assert asyncio.run(check_budget(redis, _context(), "2026-11"))[0] is True
+    redis.set.assert_not_awaited()
+    audit.assert_not_awaited()
 

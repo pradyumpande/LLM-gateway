@@ -28,6 +28,7 @@ class AuthContext(BaseModel):
     burst: int
     budget_usd: Decimal
     pii_action: str
+    output_action: str = "flag"
 
 
 def _unauthorized() -> OpenAIAPIError:
@@ -66,7 +67,8 @@ async def authenticate(request: Request) -> AuthContext:
                teams.rate_limit_rpm AS rpm,
                teams.burst AS burst,
                teams.monthly_budget_usd AS budget_usd,
-               teams.pii_action AS pii_action
+               teams.pii_action AS pii_action,
+               teams.output_action AS output_action
         FROM api_keys
         JOIN teams ON teams.id = api_keys.team_id
         WHERE api_keys.key_hash = $1 AND api_keys.active = TRUE

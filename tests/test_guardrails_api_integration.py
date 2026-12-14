@@ -192,9 +192,10 @@ def api_harness(monkeypatch, live_services, analyzer):
         )
         month = current_month()
         try:
+            # audit_log is append-only (hash chain), so its rows stay.
             await connection.execute(
-                "DELETE FROM audit_log WHERE actor = $1",
-                f"team:{identity['team_id']}",
+                "DELETE FROM usage_logs WHERE team_id = $1",
+                identity["team_id"],
             )
             await connection.execute(
                 "DELETE FROM api_keys WHERE team_id = $1",

@@ -1,0 +1,11 @@
+# Output blocklist: coarse regex rules applied to model responses.
+# Edit for your product. Matches are reported as RULE:<name> (names only, never
+# the matched text) and removed as <REMOVED_n> for teams with output_action=redact.
+#
+# Keep patterns simple and bounded: no nested quantifiers like (a+)+, because a
+# catastrophic regex can freeze a worker thread. Patterns are case-insensitive.
+# Invalid patterns fail at startup, not in production traffic.
+rules:
+  - {name: mild_insults,     pattern: '\b(?:idiot|moron|stupid)\b'}
+  - {name: off_topic_crypto, pattern: '\b(?:bitcoin|crypto(?:currency)?|nft)\b'}
+  - {name: profanity_mild,   pattern: '\b(?:damn|crap)\b'}

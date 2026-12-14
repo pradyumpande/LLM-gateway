@@ -42,6 +42,10 @@ def mock_external_services(monkeypatch):
             usage_queue_max=100,
             usage_batch_size=10,
             usage_flush_interval_s=0.1,
+            audit_queue_max=100,
+            output_rules_path="config/output_rules.yaml",
+            output_scan_max_chars=200_000,
+            output_replacement_text="withheld",
             redis_url="redis://test",
             models_config_path=Path("config/models.yaml"),
             request_deadline_s=45,
@@ -119,6 +123,7 @@ def mock_external_services(monkeypatch):
     monkeypatch.setattr(main, "current_month", lambda: "2026-11")
     monkeypatch.setattr(main, "cost_usd", _test_cost)
     monkeypatch.setattr(main, "record_spend", AsyncMock(return_value=0.006))
+    monkeypatch.setattr(main, "audit", AsyncMock())
     main.app.dependency_overrides[authenticate] = lambda: AuthContext(
         team_id=1,
         key_id=1,
@@ -1265,8 +1270,9 @@ def test_block_pii_action_rejects_before_model_resolution(monkeypatch):
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "pii_detected"
     route_plan.assert_not_called()
-    main.app.state.db.execute.assert_awaited_once()
-    details = json.loads(main.app.state.db.execute.await_args.args[3])
+    main.audit.assert_awaited_once()
+    _db, actor, event, details = main.audit.await_args.args
+    assert (actor, event) == ("team:1", "guardrail_block")
     assert details["code"] == "pii_detected"
     assert details["pii"] == {"IN_PHONE": 1}
     assert "98765 43210" not in repr(details)
@@ -1299,16 +1305,15 @@ def test_blocked_prompt_injection_logs_rule_names_not_message_text(
     assert "reveal_prompt" in caplog.text
     assert "private-marker-529" not in caplog.text
     route_plan.assert_not_called()
-    main.app.state.db.execute.assert_awaited_once()
-    query, actor, event, details = main.app.state.db.execute.await_args.args
-    assert "VALUES ($1, $2, $3::jsonb)" in query
+    main.audit.assert_awaited_once()
+    _db, actor, event, details = main.audit.await_args.args
     assert actor == "team:1"
     assert event == "guardrail_block"
-    assert json.loads(details)["injection_rules"] == [
+    assert list(details["injection_rules"]) == [
         "override_instructions",
         "reveal_prompt",
     ]
-    assert "private-marker-529" not in details
+    assert "private-marker-529" not in repr(details)
 
 
 def test_oversized_chat_is_audited_and_returns_413(monkeypatch):
@@ -1331,7 +1336,8 @@ def test_oversized_chat_is_audited_and_returns_413(monkeypatch):
     assert response.status_code == 413
     assert response.json()["error"]["code"] == "request_too_large"
     route_plan.assert_not_called()
-    main.app.state.db.execute.assert_awaited_once()
+    main.audit.assert_awaited_once()
+    assert main.audit.await_args.args[3]["code"] == "request_too_large"
 
 
 def test_budget_exceeded_returns_openai_429_before_provider_call(monkeypatch):
@@ -1615,3 +1621,105 @@ def test_provider_failure_has_chain_but_no_upstream_body():
     assert response.headers["x-cache"] == "BYPASS"
     assert response.headers["x-ratelimit-limit"] == "60"
     assert "provider-secret" not in response.text
+
+
+def _auth_with_output_action(action):
+    return lambda: AuthContext(
+        team_id=1,
+        key_id=1,
+        team_name="test-team",
+        rpm=60,
+        burst=10,
+        budget_usd=10,
+        pii_action="mask",
+        output_action=action,
+    )
+
+
+def _provider_says(content):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-provider",
+                "choices": [
+                    {"finish_reason": "stop", "message": {"role": "assistant", "content": content}}
+                ],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+            },
+        )
+
+    return handler
+
+
+def _run_with_output_policy(action, content, *, stream=False):
+    cache = SimpleNamespace(
+        semantic=None,
+        lookup=AsyncMock(return_value=LookupResult(vector=[0.1])),
+        store=AsyncMock(),
+    )
+    main.app.dependency_overrides[authenticate] = _auth_with_output_action(action)
+
+    def configure_app(app):
+        app.state.cache = cache
+        client = httpx.AsyncClient(transport=httpx.MockTransport(_provider_says(content)))
+        app.state.http_client = client
+        return client
+
+    response = run_request(
+        "POST",
+        "/v1/chat/completions",
+        json={"model": "alias", "stream": stream, "messages": [{"role": "user", "content": "hi"}]},
+        configure_app=configure_app,
+    )
+    return response, cache
+
+
+LEAK = "Your key is AKIA" + "IOSFODNN7EXAMPLE, enjoy."
+
+
+def test_output_flag_returns_unchanged_audits_and_skips_cache():
+    response, cache = _run_with_output_policy("flag", LEAK)
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == LEAK
+    assert response.headers["x-output-guardrail"] == "flagged"
+    cache.store.assert_not_awaited()
+    main.audit.assert_awaited_once()
+    _db, actor, event, details = main.audit.await_args.args
+    assert (actor, event) == ("team:1", "output_guardrail")
+    assert details["action"] == "flagged"
+    assert details["findings"] == {"SECRET:AWS_KEY": 1}
+    assert "AKIA" not in repr(details)
+
+
+def test_output_redact_and_replace_rewrite_the_response():
+    redacted, _ = _run_with_output_policy("redact", LEAK)
+    replaced, _ = _run_with_output_policy("replace", LEAK)
+
+    assert redacted.json()["choices"][0]["message"]["content"] == (
+        "Your key is <SECRET_1>, enjoy."
+    )
+    assert redacted.headers["x-output-guardrail"] == "redacted"
+    assert replaced.json()["choices"][0]["message"]["content"] == "withheld"
+    assert replaced.headers["x-output-guardrail"] == "replaced"
+
+
+def test_clean_output_is_cached_and_off_skips_scanning():
+    clean, clean_cache = _run_with_output_policy("redact", "a clean answer")
+    off, off_cache = _run_with_output_policy("off", LEAK)
+
+    assert "x-output-guardrail" not in clean.headers
+    clean_cache.store.assert_awaited_once()
+    assert off.json()["choices"][0]["message"]["content"] == LEAK
+    assert "x-output-guardrail" not in off.headers
+    off_cache.store.assert_awaited_once()  # off: not scanned, so cached as usual
+    main.audit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("action", ["redact", "replace"])
+def test_streaming_is_rejected_when_policy_rewrites_output(action):
+    response, _ = _run_with_output_policy(action, LEAK, stream=True)
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "streaming_disabled_by_policy"
