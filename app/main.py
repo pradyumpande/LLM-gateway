@@ -1,10 +1,11 @@
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import asyncio
 import json
 import logging
 import math
 import os
 import time
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any, AsyncGenerator
 from uuid import uuid4
@@ -38,6 +39,7 @@ from app.router import ModelNotFound, Router
 from app.router.errors import AllProvidersFailed, chain_string
 from app.router.helpers import all_failed_response, extract_usage
 from app.router.streaming import stream_response
+from app.usage.logger import UsageLogger
 from app.usage.pricing import cost_usd
 
 
@@ -47,6 +49,20 @@ class ChatRequest(BaseModel):
     model: str
     messages: list[dict]
     stream: bool = False
+
+
+async def _drain_bg_tasks(tasks: set[asyncio.Task], timeout: float = 5.0) -> None:
+    """Give in-flight stream finalizers a moment to finish (they log usage)."""
+    if tasks:
+        await asyncio.wait(tuple(tasks), timeout=timeout)
+
+
+async def _cancel_task(task: asyncio.Task) -> None:
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
 
 
 @asynccontextmanager
@@ -70,14 +86,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 provider_env[provider.api_key_env] = configured_key
     models_config = validate_config(models_config, provider_env)
 
-    db_pool = None
-    redis_connection = None
-    qdrant_client = None
-    cleanup_task = None
-
-    async with httpx.AsyncClient() as client:
+    # Everything registered on the stack is closed in reverse order on shutdown,
+    # even if startup fails halfway. Resulting shutdown order:
+    #   stream finalizers -> cache cleanup -> qdrant -> usage writer
+    #   -> log pool -> redis -> main db pool -> http client
+    async with AsyncExitStack() as stack:
+        client = await stack.enter_async_context(httpx.AsyncClient())
         app.state.http_client = client
         app.state.db = None
+        app.state.log_pool = None
+        app.state.usage = None
         app.state.redis = None
         app.state.analyzer = None
         app.state.cache = None
@@ -90,92 +108,85 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             provider_env,
         )
         app.state.bg_tasks = set()
-        try:
-            db_pool = await db.create_pool(settings.database_url)
-            redis_connection = redis_client.create_client(settings.redis_url)
-            await redis_connection.ping()
 
-            analyzer = await asyncio.to_thread(build_analyzer)
-            await asyncio.to_thread(
-                analyzer.analyze,
-                text="warm up 98765 43210",
-                language="en",
-                entities=settings.pii_entities,
+        db_pool = await db.create_pool(settings.database_url)
+        stack.push_async_callback(db_pool.close)
+        redis_connection = redis_client.create_client(settings.redis_url)
+        stack.push_async_callback(redis_connection.aclose)
+        await redis_connection.ping()
+
+        # Separate small pool for background writes (usage now, audit later).
+        log_pool = await db.create_log_pool(settings.database_url, settings.log_pool_max)
+        stack.push_async_callback(log_pool.close)
+        usage = UsageLogger(log_pool, settings)
+        usage.start()
+        stack.push_async_callback(usage.stop, 10)
+
+        analyzer = await asyncio.to_thread(build_analyzer)
+        await asyncio.to_thread(
+            analyzer.analyze,
+            text="warm up 98765 43210",
+            language="en",
+            entities=settings.pii_entities,
+        )
+        app.state.db = db_pool
+        app.state.log_pool = log_pool
+        app.state.usage = usage
+        app.state.redis = redis_connection
+        app.state.analyzer = analyzer
+        embedder = await asyncio.to_thread(
+            FastEmbedEmbedder,
+            settings.embed_model,
+            settings.fastembed_cache_dir,
+        )
+        semantic = None
+        if settings.semantic_enabled:
+            qdrant_client = AsyncQdrantClient(
+                url=settings.qdrant_url,
+                api_key=settings.qdrant_api_key or None,
+                timeout=5,
             )
-            app.state.db = db_pool
-            app.state.redis = redis_connection
-            app.state.analyzer = analyzer
-            embedder = await asyncio.to_thread(
-                FastEmbedEmbedder,
+            stack.push_async_callback(qdrant_client.close)
+            semantic = SemanticCache(
+                qdrant_client,
+                collection_name(settings.embed_model),
+                embedder.dim,
+                settings.semantic_threshold,
+                settings.cache_ttl_seconds,
                 settings.embed_model,
-                settings.fastembed_cache_dir,
             )
-            semantic = None
-            if settings.semantic_enabled:
-                qdrant_client = AsyncQdrantClient(
-                    url=settings.qdrant_url,
-                    api_key=settings.qdrant_api_key or None,
-                    timeout=5,
-                )
-                semantic = SemanticCache(
-                    qdrant_client,
-                    collection_name(settings.embed_model),
-                    embedder.dim,
-                    settings.semantic_threshold,
-                    settings.cache_ttl_seconds,
-                    settings.embed_model,
-                )
-                try:
-                    await semantic.ensure_collection()
-                except Exception:
-                    logger.error(
-                        "Qdrant unavailable: semantic cache disabled; exact cache only",
-                        exc_info=True,
-                    )
-                    semantic = None
-
-            app.state.cache = CacheService(
-                app.state.redis,
-                semantic,
-                embedder,
-                ttl_s=settings.cache_ttl_seconds,
-                max_bytes=settings.cache_max_bytes,
-                lookup_timeout_s=settings.cache_lookup_timeout_s,
-            )
-            if semantic is not None:
-                cleanup_task = asyncio.create_task(
-                    cleanup_loop(semantic, settings.cache_cleanup_interval_s)
-                )
-            yield
-        finally:
             try:
-                if app.state.bg_tasks:
-                    await asyncio.gather(
-                        *tuple(app.state.bg_tasks),
-                        return_exceptions=True,
-                    )
-            finally:
-                try:
-                    if cleanup_task is not None:
-                        cleanup_task.cancel()
-                        try:
-                            await cleanup_task
-                        except asyncio.CancelledError:
-                            pass
-                finally:
-                    try:
-                        if qdrant_client is not None:
-                            await qdrant_client.close()
-                    finally:
-                        try:
-                            if redis_connection is not None:
-                                await redis_connection.aclose()
-                        finally:
-                            if db_pool is not None:
-                                await db_pool.close()
+                await semantic.ensure_collection()
+            except Exception:
+                logger.error(
+                    "Qdrant unavailable: semantic cache disabled; exact cache only",
+                    exc_info=True,
+                )
+                semantic = None
 
+        app.state.cache = CacheService(
+            app.state.redis,
+            semantic,
+            embedder,
+            ttl_s=settings.cache_ttl_seconds,
+            max_bytes=settings.cache_max_bytes,
+            lookup_timeout_s=settings.cache_lookup_timeout_s,
+        )
+        if semantic is not None:
+            cleanup_task = asyncio.create_task(
+                cleanup_loop(semantic, settings.cache_cleanup_interval_s)
+            )
+            stack.push_async_callback(_cancel_task, cleanup_task)
 
-app = FastAPI(lifespan=lifespan)
+        # Registered last, so it runs first: finalizers still need the writers.
+        stack.push_async_callback(_drain_bg_tasks, app.state.bg_tasks)
+        yield
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+app = FastAPI(title="LLM Gateway", lifespan=lifespan)
 app.include_router(admin_router)
 logger = logging.getLogger(__name__)
 
@@ -365,6 +376,37 @@ async def chat_completions(
             req.model,
         )
 
+    # Only route to aliases whose cost we can record. Unpriced aliases are
+    # skipped inside a tier; if nothing priced is left, fail before any
+    # provider call so spend is never untracked.
+    pricing_errors: dict[str, str] = {}
+    for alias in plan.candidates:
+        try:
+            cost_usd(alias, 0, 0)
+        except ValueError as exc:
+            pricing_errors[alias] = str(exc)
+    priced = [alias for alias in plan.candidates if alias not in pricing_errors]
+    if not priced:
+        return _finish_chat_response(
+            _error_response(
+                503,
+                pricing_errors[plan.candidates[0]],
+                dict(response.headers),
+            ),
+            response,
+            auth,
+            req.model,
+            cost=None,
+        )
+    if len(priced) != len(plan.candidates):
+        logger.warning(
+            "Skipping unpriced aliases %s; add rates to config/pricing.yaml. "
+            "request_id=%s",
+            sorted(pricing_errors),
+            request.state.request_id,
+        )
+        plan = replace(plan, candidates=priced)
+
     cache = request.app.state.cache
     info = build_cache_info(
         payload,
@@ -429,18 +471,6 @@ async def chat_completions(
     response.headers["X-Cache"] = "BYPASS" if info.bypass_reason else "MISS"
     if info.bypass_reason:
         response.headers["X-Cache-Bypass"] = info.bypass_reason
-
-    for candidate in plan.candidates:
-        try:
-            cost_usd(candidate, 0, 0)
-        except ValueError as exc:
-            return _finish_chat_response(
-                _error_response(503, str(exc), dict(response.headers)),
-                response,
-                auth,
-                req.model,
-                cost=None,
-            )
 
     try:
         alias, result, attempts = await router.executor.run(

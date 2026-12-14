@@ -9,29 +9,33 @@ providers:
     base_url: https://openrouter.ai/api/v1
     api_key_env: OPENROUTER_API_KEY
   mock:
-    base_url: http://localhost:9000/v1
+    base_url: http://127.0.0.1:9000/v1
     api_key_env: MOCK_API_KEY
 
-models:                       # key = the alias clients send as "model"
-  groq-8b:
+# key = the alias clients send as "model". Aliases are a stable public name;
+# model_id is what the provider actually serves and can be swapped freely.
+# Provider catalogues change: check GET <base_url>/models when a model 404s.
+models:
+  groq-8b:                    # small/fast Groq model
     provider: groq
-    model_id: llama-3.1-8b-instant
-  groq-70b:
+    model_id: openai/gpt-oss-20b
+  groq-70b:                   # large Groq model
     provider: groq
-    model_id: llama-3.3-70b-versatile
+    model_id: openai/gpt-oss-120b
   gemini-flash-lite:
     provider: gemini
-    model_id: gemini-2.5-flash-lite
+    model_id: gemini-3.5-flash-lite
   gemini-flash:
     provider: gemini
-    model_id: gemini-2.5-flash
+    model_id: gemini-3.5-flash
   openrouter-free:
     provider: openrouter
-    model_id: meta-llama/llama-3.3-70b-instruct:free
+    model_id: google/gemma-4-31b-it:free
   mock-fast:
     provider: mock
     model_id: mock-1
 
+# Aliases with no price in config/pricing.yaml are skipped when routing.
 routing:
   strong_threshold: 1
   tiers:

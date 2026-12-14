@@ -214,6 +214,10 @@ async def test_mock_fast_budget_rejects_after_first_success(
         "app.main.Settings",
         lambda: SimpleNamespace(
             database_url="postgresql://test",
+            log_pool_max=1,
+            usage_queue_max=100,
+            usage_batch_size=10,
+            usage_flush_interval_s=0.1,
             redis_url=redis_url,
             models_config_path="config/models.yaml",
             request_deadline_s=45,

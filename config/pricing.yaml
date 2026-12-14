@@ -1,15 +1,15 @@
 # USD per 1,000,000 tokens.
-# Groq currently lists these models as Enterprise / Contact Sales, with no
-# published token rates. Add contracted rates here when available.
+# Groq rates are not filled in yet. Unpriced aliases are skipped when a tier
+# is routed (and a pinned request to one returns 503), so Groq stays unused
+# until you add its current per-1M-token rates here.
 groq-8b:      {input: null, output: null}
 groq-70b:     {input: null, output: null}
 
-# Placeholder rates for the configured Gemini Flash Lite alias.
+# Placeholder rates for gemini-flash-lite (gemini-3.5-flash-lite); verify.
 gemini-flash-lite: {input: 0.10, output: 0.40}
 
-# Gemini 2.5 Flash Standard paid-tier pricing through November 30, 2026.
-# From December 1, 2026 it routes to Gemini 3.5 Flash-Lite at the same rates.
-# https://ai.google.dev/gemini-api/docs/pricing#gemini-2.5-flash
+# Rates carried over from Gemini 2.5 Flash; verify for gemini-3.5-flash.
+# https://ai.google.dev/gemini-api/docs/pricing
 gemini-flash: {input: 0.30, output: 2.50}
 
 # Notional rates for a free OpenRouter model.

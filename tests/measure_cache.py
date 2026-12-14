@@ -283,7 +283,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--endpoint",
-        default="http://localhost:8000",
+        default="http://127.0.0.1:8000",
         help="Gateway base URL.",
     )
     args = parser.parse_args()

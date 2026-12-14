@@ -29,6 +29,10 @@ def _configure_auth_dependencies(monkeypatch, *, auth_row):
         "Settings",
         lambda: SimpleNamespace(
             database_url="postgresql://test",
+            log_pool_max=1,
+            usage_queue_max=100,
+            usage_batch_size=10,
+            usage_flush_interval_s=0.1,
             redis_url="redis://test",
             models_config_path="config/models.yaml",
             request_deadline_s=45,

@@ -35,6 +35,10 @@ def admin_client(monkeypatch):
         "Settings",
         lambda: SimpleNamespace(
             database_url="postgresql://test",
+            log_pool_max=1,
+            usage_queue_max=100,
+            usage_batch_size=10,
+            usage_flush_interval_s=0.1,
             redis_url="redis://test",
             models_config_path="config/models.yaml",
             request_deadline_s=45,
@@ -138,6 +142,27 @@ def test_admin_routes_reject_missing_and_invalid_tokens(admin_client):
     database.fetch.assert_not_awaited()
 
 
+def test_logging_stats_reports_writer_counters(admin_client):
+    client, _, _ = admin_client
+
+    assert client.get("/admin/logging").status_code == 401
+    response = client.get("/admin/logging", headers=HEADERS)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["audit"] is None
+    assert body["usage"] == {
+        "queue_depth": 0,
+        "written": 0,
+        "dropped": 0,
+        "failed_batches": 0,
+        "poisoned": 0,
+        "lost": 0,
+        "healthy": True,
+        "suppressed_anonymous": 0,
+    }
+
+
 def test_route_preview_returns_decision_for_admin_request(admin_client):
     client, _, _ = admin_client
 
@@ -235,9 +260,48 @@ def test_create_team_uses_parameterized_insert(admin_client):
     assert response.status_code == 200
     assert response.json()["name"] == "search-team"
     query, *values = database.fetchrow.await_args.args
-    assert "VALUES ($1, $2, $3, $4)" in query
+    assert "VALUES ($1, $2, $3, $4, $5)" in query
     assert "search-team" not in query
-    assert values == ["search-team", Decimal("5"), 60, 10]
+    assert values == ["search-team", Decimal("5"), 60, 10, "mask"]
+
+
+def test_create_team_duplicate_name_returns_409(admin_client):
+    import asyncpg
+
+    client, database, _ = admin_client
+    database.fetchrow.side_effect = asyncpg.UniqueViolationError("duplicate")
+
+    response = client.post(
+        "/admin/teams",
+        headers=HEADERS,
+        json={
+            "name": "search-team",
+            "monthly_budget_usd": 5,
+            "rate_limit_rpm": 60,
+            "burst": 10,
+        },
+    )
+
+    assert response.status_code == 409
+    assert "already exists" in response.json()["detail"]
+
+
+def test_create_team_rejects_non_positive_limits(admin_client):
+    client, database, _ = admin_client
+
+    response = client.post(
+        "/admin/teams",
+        headers=HEADERS,
+        json={
+            "name": "bad-team",
+            "monthly_budget_usd": 5,
+            "rate_limit_rpm": 0,
+            "burst": 10,
+        },
+    )
+
+    assert response.status_code == 422
+    database.fetchrow.assert_not_awaited()
 
 
 def test_patch_team_and_list_teams(admin_client):

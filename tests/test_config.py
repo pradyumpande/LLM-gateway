@@ -99,7 +99,7 @@ def test_load_models_config_parses_yaml_models():
 
     assert isinstance(config.providers["groq"], ProviderConfig)
     assert isinstance(config.models["groq-8b"], ModelConfig)
-    assert config.models["groq-8b"].model_id == "llama-3.1-8b-instant"
+    assert config.models["groq-8b"].model_id == "openai/gpt-oss-20b"
     assert config.routing.tiers["cheap"] == [
         "groq-8b",
         "gemini-flash-lite",
@@ -249,7 +249,7 @@ def test_resolve_returns_provider_model_id_and_environment_key(monkeypatch):
         base_url="https://api.groq.com/openai/v1",
         api_key_env="GROQ_API_KEY",
     )
-    assert model_id == "llama-3.1-8b-instant"
+    assert model_id == "openai/gpt-oss-20b"
     assert api_key == "test-groq-key"
 
 

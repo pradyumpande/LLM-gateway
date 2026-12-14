@@ -20,7 +20,7 @@ def ask(
 ) -> None:
     started = time.perf_counter()
     response = httpx.post(
-        "http://localhost:8000/v1/chat/completions",
+        "http://127.0.0.1:8000/v1/chat/completions",
         headers={"Authorization": f"Bearer {KEY}", **(headers or {})},
         json={
             "model": model,

@@ -74,10 +74,24 @@ class Settings(BaseSettings):
     semantic_max_chars: int = Field(default=1000, gt=0)
     embed_model: str = "BAAI/bge-small-en-v1.5"
     fastembed_cache_dir: Path = FASTEMBED_CACHE_DIR
+    # Usage/audit logging (async queues, batched writes, dedicated DB pool)
+    usage_queue_max: int = Field(default=10_000, gt=0)
+    usage_batch_size: int = Field(default=100, gt=0)
+    usage_flush_interval_s: float = Field(default=1.0, gt=0)
+    audit_queue_max: int = Field(default=5_000, gt=0)
+    log_pool_max: int = Field(default=3, gt=0)
+    # Tracing (OpenTelemetry -> OTLP/HTTP, e.g. Jaeger)
+    otel_enabled: bool = True
+    otel_exporter_otlp_endpoint: str = "http://localhost:4318"
+    otel_sample_ratio: float = Field(default=1.0, ge=0, le=1)
+    # Output guardrails
+    output_scan_max_chars: int = Field(default=200_000, gt=0)
+    output_rules_path: Path = PROJECT_ROOT / "config" / "output_rules.yaml"
+    output_replacement_text: str = "This response was withheld by content policy."
 
-    @field_validator("fastembed_cache_dir")
+    @field_validator("fastembed_cache_dir", "output_rules_path")
     @classmethod
-    def resolve_fastembed_cache_dir(cls, value: Path) -> Path:
+    def resolve_project_relative_path(cls, value: Path) -> Path:
         if value.is_absolute():
             return value
         return PROJECT_ROOT / value

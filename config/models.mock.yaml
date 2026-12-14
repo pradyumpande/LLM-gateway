@@ -1,7 +1,7 @@
 providers:
-  mock-a: {base_url: http://localhost:9000/v1, api_key_env: MOCK_API_KEY}
-  mock-b: {base_url: http://localhost:9001/v1, api_key_env: MOCK_API_KEY}
-  mock-c: {base_url: http://localhost:9002/v1, api_key_env: MOCK_API_KEY}
+  mock-a: {base_url: http://127.0.0.1:9000/v1, api_key_env: MOCK_API_KEY}
+  mock-b: {base_url: http://127.0.0.1:9001/v1, api_key_env: MOCK_API_KEY}
+  mock-c: {base_url: http://127.0.0.1:9002/v1, api_key_env: MOCK_API_KEY}
 
 models:
   cheap-a: {provider: mock-a, model_id: mock-a-small}

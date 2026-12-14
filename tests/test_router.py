@@ -193,7 +193,7 @@ def test_all_failed_response_is_sanitized_and_carries_chain_headers(
         "a:503" if expected_status == 502 else "a:skipped" if expected_status == 503 else ""
     )
     assert response.headers.get("Retry-After") == (
-        "2.2" if expected_status == 503 else None
+        "3" if expected_status == 503 else None
     )
     assert expected_code.encode() in response.body
     assert b"provider response" not in response.body

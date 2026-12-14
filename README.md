@@ -1,5 +1,44 @@
 # LLM-gateway
 
+An OpenAI-compatible gateway: clients call `POST /v1/chat/completions` with a
+gateway key; the gateway checks auth, rate limit, budget and guardrails, serves
+from cache when it can, and otherwise routes to a provider with retries,
+fallback and circuit breakers.
+
+## Quick start (Windows / PowerShell)
+
+```powershell
+# 1. Infrastructure: Postgres, Redis, Qdrant (Docker Desktop must be running)
+docker compose up -d
+
+# 2. One-time setup
+.\.venv313\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv313\Scripts\python.exe -m spacy download en_core_web_sm
+copy .env.example .env   # then fill in ADMIN_TOKEN and provider API keys
+
+# 3. (Optional, offline) start the three mock providers on ports 9000-9002
+.\.venv313\Scripts\python.exe scripts\run_mocks.py
+
+# 4. Start the gateway
+.\.venv313\Scripts\python.exe -m uvicorn app.main:app --port 8000
+#    offline only: $env:MODELS_CONFIG_PATH="config/models.mock.yaml" first
+
+# 5. Create a team and a key, then call it
+$h = @{ "X-Admin-Token" = "<ADMIN_TOKEN>" }
+$team = Invoke-RestMethod -Method Post http://127.0.0.1:8000/admin/teams -Headers $h `
+  -ContentType application/json `
+  -Body '{"name":"demo","monthly_budget_usd":10,"rate_limit_rpm":60,"burst":10}'
+$key = (Invoke-RestMethod -Method Post "http://127.0.0.1:8000/admin/teams/$($team.id)/keys" -Headers $h).key
+$env:KEY = $key; .\.venv313\Scripts\python.exe try_cache.py
+
+# Tests (integration tests need step 1)
+.\.venv313\Scripts\python.exe -m pytest -q
+```
+
+Use `127.0.0.1` rather than `localhost` for local URLs: on Windows `localhost`
+tries IPv6 first and adds ~2 s to every request to a server bound to 127.0.0.1.
+Swagger UI with every endpoint is at http://127.0.0.1:8000/docs.
+
 Authentication context is cached in Redis for 60 seconds. Changes to team
 limits may therefore take up to 60 seconds to apply to requests.
 
@@ -68,7 +107,7 @@ mock provider B.
 Start the three mock servers from PowerShell with
 `.\.venv313\Scripts\python.exe scripts\run_mocks.py`. Each server exposes
 `/_control` (GET/POST), `/_stats`, and `/_reset_stats`. For example, POST
-`{"fail_rate":1.0,"fail_status":503}` to `http://localhost:9000/_control` to
+`{"fail_rate":1.0,"fail_status":503}` to `http://127.0.0.1:9000/_control` to
 make provider A return injected 503 errors, then restore it with
 `{"fail_rate":0}`. Streaming supports `stream_options.include_usage`; set
 `stream_fail_after` through `/_control` to inject a mid-stream abort.
@@ -137,7 +176,7 @@ the score meets or exceeds it. Inspect a decision with the admin-protected
 `POST /admin/route-preview` endpoint:
 
 ```bash
-curl -s -X POST http://localhost:8000/admin/route-preview \
+curl -s -X POST http://127.0.0.1:8000/admin/route-preview \
   -H "X-Admin-Token: $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"messages":[{"role":"user","content":"Explain step by step why quicksort is O(n log n) on average and prove it"}]}'

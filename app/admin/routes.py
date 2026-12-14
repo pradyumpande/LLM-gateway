@@ -2,8 +2,9 @@ import secrets
 from decimal import Decimal
 from typing import Literal, Optional
 
+import asyncpg
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.auth import generate_key, hash_key, key_prefix
 from app.config import Settings
@@ -26,18 +27,22 @@ def require_admin_token(
         raise HTTPException(status_code=401, detail="Missing or invalid admin token.")
 
 
+PiiAction = Literal["mask", "block", "log_only"]
+
+
 class TeamCreate(BaseModel):
-    name: str
-    monthly_budget_usd: Decimal
-    rate_limit_rpm: int
-    burst: int
+    name: str = Field(min_length=1, max_length=200)
+    monthly_budget_usd: Decimal = Field(ge=0)
+    rate_limit_rpm: int = Field(gt=0)
+    burst: int = Field(gt=0)
+    pii_action: PiiAction = "mask"
 
 
 class TeamUpdate(BaseModel):
-    monthly_budget_usd: Optional[Decimal] = None
-    rate_limit_rpm: Optional[int] = None
-    burst: Optional[int] = None
-    pii_action: Optional[Literal["mask", "block", "log_only"]] = None
+    monthly_budget_usd: Optional[Decimal] = Field(default=None, ge=0)
+    rate_limit_rpm: Optional[int] = Field(default=None, gt=0)
+    burst: Optional[int] = Field(default=None, gt=0)
+    pii_action: Optional[PiiAction] = None
 
 
 router = APIRouter(
@@ -88,20 +93,40 @@ async def reset_provider(name: str, request: Request) -> dict[str, bool]:
     return {"ok": True}
 
 
+@router.get("/logging")
+async def logging_stats(request: Request) -> dict:
+    """Health of the background writers: queue depth, written/dropped/lost counts."""
+    state = request.app.state
+    usage = getattr(state, "usage", None)
+    audit = getattr(state, "audit", None)  # audit writer arrives in Step 5
+    return {
+        "usage": usage.stats() if usage is not None else None,
+        "audit": audit.stats() if audit is not None else None,
+    }
+
+
 @router.post("/teams")
 async def create_team(team: TeamCreate, request: Request) -> dict:
-    row = await request.app.state.db.fetchrow(
-        """
-        INSERT INTO teams (name, monthly_budget_usd, rate_limit_rpm, burst)
-        VALUES ($1, $2, $3, $4)
-        RETURNING id, name, monthly_budget_usd, rate_limit_rpm, burst,
-                  pii_action, created_at
-        """,
-        team.name,
-        team.monthly_budget_usd,
-        team.rate_limit_rpm,
-        team.burst,
-    )
+    try:
+        row = await request.app.state.db.fetchrow(
+            """
+            INSERT INTO teams
+                (name, monthly_budget_usd, rate_limit_rpm, burst, pii_action)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING id, name, monthly_budget_usd, rate_limit_rpm, burst,
+                      pii_action, created_at
+            """,
+            team.name,
+            team.monthly_budget_usd,
+            team.rate_limit_rpm,
+            team.burst,
+            team.pii_action,
+        )
+    except asyncpg.UniqueViolationError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Team {team.name!r} already exists.",
+        ) from exc
     return dict(row)
 
 

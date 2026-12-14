@@ -38,6 +38,10 @@ def mock_external_services(monkeypatch):
         "Settings",
         lambda: SimpleNamespace(
             database_url="postgresql://test",
+            log_pool_max=1,
+            usage_queue_max=100,
+            usage_batch_size=10,
+            usage_flush_interval_s=0.1,
             redis_url="redis://test",
             models_config_path=Path("config/models.yaml"),
             request_deadline_s=45,
@@ -309,13 +313,21 @@ def test_lifespan_connects_and_closes_database_and_redis(monkeypatch):
         "build_analyzer",
         Mock(return_value=SimpleNamespace(analyze=Mock(return_value=[]))),
     )
+    log_pool = SimpleNamespace(close=AsyncMock())
     create_pool = AsyncMock(return_value=db_pool)
+    create_log_pool = AsyncMock(return_value=log_pool)
     create_client = Mock(return_value=redis_client)
     monkeypatch.setattr(main.db, "create_pool", create_pool)
+    monkeypatch.setattr(main.db, "create_log_pool", create_log_pool)
     monkeypatch.setattr(main.redis_client, "create_client", create_client)
 
     with TestClient(main.app):
         create_pool.assert_awaited_once_with("postgresql://test")
+        create_log_pool.assert_awaited_once_with(
+            "postgresql://test", settings.log_pool_max
+        )
+        assert main.app.state.log_pool is log_pool
+        assert main.app.state.usage.pool is log_pool
         create_client.assert_called_once_with("redis://test")
         redis_client.ping.assert_awaited_once()
         assert main.app.state.db is db_pool
@@ -324,6 +336,7 @@ def test_lifespan_connects_and_closes_database_and_redis(monkeypatch):
 
     redis_client.aclose.assert_awaited_once()
     db_pool.close.assert_awaited_once()
+    log_pool.close.assert_awaited_once()
 
 
 def test_lifespan_initializes_and_closes_semantic_cache(monkeypatch):
@@ -773,6 +786,33 @@ def test_mock_config_unknown_model_does_not_call_provider(monkeypatch):
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "model_not_found"
     provider_chat.assert_not_awaited()
+
+
+def test_tier_skips_unpriced_aliases_instead_of_failing(monkeypatch):
+    def cost_without_cheap_a(alias, prompt_tokens, completion_tokens):
+        if alias == "cheap-a":
+            raise ValueError("No published token price is configured for alias 'cheap-a'.")
+        return _test_cost(alias, prompt_tokens, completion_tokens)
+
+    _use_mock_models_config(monkeypatch)
+    monkeypatch.setattr(main, "cost_usd", cost_without_cheap_a)
+    calls = []
+
+    async def fake_chat(provider, payload, model_id, timeout):
+        calls.append(_model_alias(model_id))
+        return _completion("priced")
+
+    monkeypatch.setattr(OpenAICompatProvider, "chat", fake_chat)
+    response = run_request(
+        "POST",
+        "/v1/chat/completions",
+        json={"model": "cheap", "messages": [{"role": "user", "content": "hi"}]},
+        headers={"Cache-Control": "no-store"},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["x-model"] == "cheap-b"
+    assert calls == ["cheap-b"]
 
 
 def test_mock_config_retries_first_alias_then_falls_back_without_mutation(monkeypatch):
@@ -1318,6 +1358,33 @@ def test_budget_exceeded_returns_openai_429_before_provider_call(monkeypatch):
     assert response.headers["x-team"] == "test-team"
     assert response.headers["x-cost"] == "0"
     route_plan.assert_not_called()
+
+
+def test_tier_skips_unpriced_alias_and_routes_to_priced_one(monkeypatch):
+    def priced_except_alias(alias, prompt_tokens, completion_tokens):
+        if alias == "alias":
+            raise ValueError("No published token price is configured for alias 'alias'.")
+        return _test_cost(alias, prompt_tokens, completion_tokens)
+
+    monkeypatch.setattr(main, "cost_usd", priced_except_alias)
+    calls = []
+
+    async def fake_chat(provider, payload, model_id, timeout):
+        calls.append(model_id)
+        return _completion()
+
+    monkeypatch.setattr(OpenAICompatProvider, "chat", fake_chat)
+
+    response = run_request(
+        "POST",
+        "/v1/chat/completions",
+        json={"model": "cheap", "messages": [{"role": "user", "content": "hi"}]},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["x-model"] == "mock-fast"
+    assert response.headers["x-fallback-chain"] == "mock-fast:200"
+    assert len(calls) == 1
 
 
 def test_unpriced_model_returns_503_before_provider_call(monkeypatch):

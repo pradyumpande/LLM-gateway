@@ -1,3 +1,4 @@
+import math
 from typing import Any
 
 from fastapi.responses import JSONResponse
@@ -48,7 +49,8 @@ def all_failed_response(error: AllProvidersFailed) -> JSONResponse:
     }[error.status]
     headers = {"X-Fallback-Chain": chain_string(error.attempts)}
     if error.status == 503:
-        headers["Retry-After"] = str(error.retry_after_s or 5)
+        # Retry-After must be a whole number of seconds.
+        headers["Retry-After"] = str(math.ceil(error.retry_after_s or 5))
     return openai_error(
         error.status,
         "No provider could serve this request. Try again shortly.",
