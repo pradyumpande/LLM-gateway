@@ -127,6 +127,7 @@ def admin_client(monkeypatch):
     )
 
     with TestClient(main.app) as client:
+        database.fetch.reset_mock()  # ignore the startup spend reseed
         yield client, database, redis
 
 
@@ -161,6 +162,19 @@ def test_logging_stats_reports_writer_counters(admin_client):
         "healthy": True,
         "suppressed_anonymous": 0,
     }
+
+
+def test_spend_reseed_endpoint_returns_seeded_count(admin_client, monkeypatch):
+    client, database, redis = admin_client
+    reseed = AsyncMock(return_value=2)
+    monkeypatch.setattr(admin_routes, "reseed_spend", reseed)
+
+    assert client.post("/admin/spend/reseed").status_code == 401
+    response = client.post("/admin/spend/reseed", headers=HEADERS)
+
+    assert response.status_code == 200
+    assert response.json() == {"seeded": 2}
+    reseed.assert_awaited_once_with(database, redis)
 
 
 def test_route_preview_returns_decision_for_admin_request(admin_client):

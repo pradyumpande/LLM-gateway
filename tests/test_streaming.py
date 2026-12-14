@@ -54,6 +54,7 @@ async def test_midstream_failure_emits_error_and_done_and_records_failure(
     monkeypatch,
 ):
     app, breaker = _app()
+    st = SimpleNamespace()
     stream = TrackingStream()
     response = httpx.Response(200, stream=stream)
     cost = Mock(return_value=Decimal("0.01"))
@@ -83,6 +84,7 @@ async def test_midstream_failure_emits_error_and_done_and_records_failure(
             {"messages": [{"role": "user", "content": "hello"}]},
             _context(),
             "2026-11",
+            st,
         )
     ]
     await asyncio.gather(*tuple(app.state.bg_tasks))
@@ -93,6 +95,10 @@ async def test_midstream_failure_emits_error_and_done_and_records_failure(
     assert breaker.stats["failure"] == 1
     assert stream.closed
     cost.assert_called_once_with("model-a", 1, 1)
+    assert st.error_code == "stream_interrupted"
+    assert (st.prompt_tokens, st.completion_tokens) == (1, 1)
+    assert st.cost_usd == Decimal("0.01")
+    assert st.usage_estimated is True
     spend.assert_awaited_once_with(
         app.state.redis,
         app.state.db,
@@ -105,6 +111,7 @@ async def test_midstream_failure_emits_error_and_done_and_records_failure(
 @pytest.mark.asyncio
 async def test_client_cancellation_does_not_count_as_provider_failure(monkeypatch):
     app, breaker = _app()
+    st = SimpleNamespace()
     stream = TrackingStream()
     response = httpx.Response(200, stream=stream)
     spend = AsyncMock()
@@ -136,6 +143,7 @@ async def test_client_cancellation_does_not_count_as_provider_failure(monkeypatc
             {"messages": [{"role": "user", "content": "hello world"}]},
             _context(),
             "2026-11",
+            st,
         ):
             first_chunk.set()
 
@@ -149,3 +157,5 @@ async def test_client_cancellation_does_not_count_as_provider_failure(monkeypatc
     assert breaker.stats["failure"] == 0
     assert stream.closed
     spend.assert_awaited_once()
+    assert not hasattr(st, "error_code")
+    assert st.cost_usd == Decimal("0.002")  # partial stream is still billed

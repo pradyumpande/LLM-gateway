@@ -5,7 +5,7 @@ from fastapi.responses import JSONResponse
 
 from app.errors import openai_error
 from app.router.classifier import message_text
-from app.router.errors import AllProvidersFailed, chain_string
+from app.router.errors import AllProvidersFailed, Attempt, chain_string
 
 
 def extract_usage(
@@ -39,6 +39,15 @@ def extract_usage(
         if isinstance(message, dict) and isinstance(message.get("content"), str):
             output = message["content"]
     return prompt_chars // 4, len(output) // 4, True
+
+
+def note_attempts(st: Any, attempts: list[Attempt], *, stream: bool = False) -> None:
+    """Record the provider attempts on request.state for the usage log."""
+    tried = [a for a in attempts if a.outcome != "skipped"]
+    st.fallback_chain = chain_string(attempts)
+    st.attempts = len(tried)
+    # For streams the provider time is the whole stream, so it is not tracked.
+    st.provider_ms = None if stream else sum(a.ms for a in tried)
 
 
 def all_failed_response(error: AllProvidersFailed) -> JSONResponse:

@@ -8,7 +8,6 @@ import time
 from dataclasses import replace
 from decimal import Decimal
 from typing import Any, AsyncGenerator
-from uuid import uuid4
 
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, Request, Response
@@ -20,7 +19,7 @@ from app import db, redis_client
 from app.admin.routes import router as admin_router
 from app.audit import audit
 from app.auth import AuthContext, authenticate
-from app.budget import check_budget, current_month, record_spend
+from app.budget import check_budget, current_month, record_spend, reseed_spend
 from app.cache.embedder import FastEmbedEmbedder
 from app.cache.policy import build_cache_info
 from app.cache.semantic import SemanticCache, collection_name
@@ -32,12 +31,13 @@ from app.config import (
 )
 from app.errors import OpenAIAPIError, openai_error
 from app.guardrails.pii import build_analyzer
+from app.middleware import ObservabilityMiddleware
 from app.guardrails.pipeline import run_input_guardrails
 from app.providers.base import ProviderError
 from app.ratelimit import check_rate_limit
 from app.router import ModelNotFound, Router
-from app.router.errors import AllProvidersFailed, chain_string
-from app.router.helpers import all_failed_response, extract_usage
+from app.router.errors import AllProvidersFailed
+from app.router.helpers import all_failed_response, extract_usage, note_attempts
 from app.router.streaming import stream_response
 from app.usage.logger import UsageLogger
 from app.usage.pricing import cost_usd
@@ -114,6 +114,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         redis_connection = redis_client.create_client(settings.redis_url)
         stack.push_async_callback(redis_connection.aclose)
         await redis_connection.ping()
+        try:
+            seeded = await reseed_spend(db_pool, redis_connection)
+            logger.info("Reseeded %d spend counters from usage_logs", seeded)
+        except Exception:
+            logger.error("Spend reseed failed; counters start from Redis as-is", exc_info=True)
 
         # Separate small pool for background writes (usage now, audit later).
         log_pool = await db.create_log_pool(settings.database_url, settings.log_pool_max)
@@ -187,24 +192,9 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 app = FastAPI(title="LLM Gateway", lifespan=lifespan)
+app.add_middleware(ObservabilityMiddleware)
 app.include_router(admin_router)
 logger = logging.getLogger(__name__)
-
-
-@app.middleware("http")
-async def add_request_id(request: Request, call_next: Any):
-    request_id = str(uuid4())
-    request.state.request_id = request_id
-    request.state.pii_found = False
-    request.state.injection_flag = False
-    request.state.pii_masked_count = 0
-    response = await call_next(request)
-    response.headers["X-Request-Id"] = request_id
-    if request.state.pii_masked_count:
-        response.headers["X-PII-Masked"] = str(request.state.pii_masked_count)
-    if request.state.injection_flag:
-        response.headers["X-Injection-Flag"] = "true"
-    return response
 
 
 def _error_response(
@@ -263,13 +253,16 @@ async def chat_completions(
     auth: AuthContext = Depends(authenticate),
 ) -> Any:
     t0 = time.perf_counter()
+    st = request.state  # annotations read by ObservabilityMiddleware
+    st.model_requested = req.model
+    st.stream = req.stream
     response.headers["X-RateLimit-Limit"] = str(auth.rpm)
     try:
         allowed, retry_after_ms = await check_rate_limit(request.app.state.redis, auth)
     except Exception:
         logger.exception(
             "Rate limiter unavailable; allowing request (fail-open). request_id=%s",
-            request.state.request_id,
+            st.request_id,
         )
     else:
         if not allowed:
@@ -308,22 +301,22 @@ async def chat_completions(
 
     payload = req.model_dump(exclude_none=True)
     guard = await run_input_guardrails(payload, auth, request.app.state)
-    request.state.pii_found = guard.pii_total > 0
-    request.state.injection_flag = guard.injection_flagged
+    st.pii_found = guard.pii_total > 0
+    st.injection_flag = guard.injection_flagged
     if auth.pii_action == "mask" and guard.pii_total:
-        request.state.pii_masked_count = guard.pii_total
+        st.pii_masked_count = guard.pii_total
     if auth.pii_action == "log_only" and guard.pii_total:
         logger.info(
             "PII detected; passing original content per team policy. "
             "request_id=%s counts=%s",
-            request.state.request_id,
+            st.request_id,
             guard.pii_counts,
         )
 
     if guard.injection_flagged:
         logger.warning(
             "Prompt-injection signal request_id=%s score=%s rules=%s",
-            request.state.request_id,
+            st.request_id,
             guard.injection_score,
             guard.injection_rules,
         )
@@ -403,7 +396,7 @@ async def chat_completions(
             "Skipping unpriced aliases %s; add rates to config/pricing.yaml. "
             "request_id=%s",
             sorted(pricing_errors),
-            request.state.request_id,
+            st.request_id,
         )
         plan = replace(plan, candidates=priced)
 
@@ -413,8 +406,8 @@ async def chat_completions(
         auth.team_id,
         enabled=settings.cache_enabled,
         max_temperature=settings.cache_max_temperature,
-        pii_found=request.state.pii_found,
-        injection_flagged=request.state.injection_flag,
+        pii_found=st.pii_found,
+        injection_flagged=st.injection_flag,
         cache_control=request.headers.get("cache-control"),
         semantic_enabled=settings.semantic_enabled and cache.semantic is not None,
         sem_min=settings.semantic_min_chars,
@@ -435,8 +428,11 @@ async def chat_completions(
     if lookup.kind is not None and lookup.entry is not None:
         body = materialise(lookup.entry)
         saved = float(lookup.entry["cost_usd"])
-        request.state.cache_status = f"{lookup.kind}_hit"
-        request.state.saved_usd = saved
+        st.cache_status = f"{lookup.kind}_hit"
+        st.saved_usd = saved
+        st.model_used, st.provider = lookup.entry["model_alias"], "cache"
+        st.provider_ms, st.attempts = 0, 0
+        st.route_tier, st.route_score = plan.tier, plan.score
         headers = dict(response.headers)
         headers.update(
             {
@@ -450,7 +446,7 @@ async def chat_completions(
         if lookup.score is not None:
             headers["X-Cache-Score"] = f"{lookup.score:.4f}"
         print(
-            f"req={request.state.request_id} cache={lookup.kind} "
+            f"req={st.request_id} cache={lookup.kind} "
             f"latency_ms={(time.perf_counter() - t0) * 1000:.0f}"
         )
         cached_usage = body.get("usage")
@@ -462,12 +458,12 @@ async def chat_completions(
             cached_usage.get("prompt_tokens") if isinstance(cached_usage, dict) else None,
             cached_usage.get("completion_tokens") if isinstance(cached_usage, dict) else None,
             Decimal(0),
-            cache_status=request.state.cache_status,
+            cache_status=st.cache_status,
             saved_usd=saved,
         )
 
-    request.state.cache_status = "miss"
-    request.state.saved_usd = 0.0
+    st.cache_status = "miss"
+    st.saved_usd = 0.0
     response.headers["X-Cache"] = "BYPASS" if info.bypass_reason else "MISS"
     if info.bypass_reason:
         response.headers["X-Cache-Bypass"] = info.bypass_reason
@@ -498,6 +494,7 @@ async def chat_completions(
             cost=None,
         )
     except AllProvidersFailed as exc:
+        note_attempts(st, exc.attempts)
         failure_response = all_failed_response(exc)
         failure_response.headers.update(response.headers)
         return _finish_chat_response(
@@ -508,6 +505,7 @@ async def chat_completions(
             cost=None,
         )
 
+    note_attempts(st, attempts)
     prompt_tokens, completion_tokens, estimated = extract_usage(result, payload)
     try:
         cost = cost_usd(alias, prompt_tokens, completion_tokens)
@@ -519,6 +517,8 @@ async def chat_completions(
             req.model,
             cost=None,
         )
+    st.prompt_tokens, st.completion_tokens = prompt_tokens, completion_tokens
+    st.cost_usd, st.usage_estimated = cost, estimated
 
     await record_spend(
         request.app.state.redis,
@@ -529,13 +529,11 @@ async def chat_completions(
     )
 
     provider = router.alias_provider[alias]
-    request.state.model_used = alias
-    request.state.provider = provider
-    request.state.fallback_chain = chain_string(attempts)
-    request.state.route_tier = plan.tier
-    request.state.route_score = plan.score
-    request.state.route_reasons = plan.reasons
-    request.state.usage_estimated = estimated
+    st.model_used = alias
+    st.provider = provider
+    st.route_tier = plan.tier
+    st.route_score = plan.score
+    st.route_reasons = plan.reasons
     background_tasks.add_task(
         cache.store,
         info,
@@ -551,10 +549,8 @@ async def chat_completions(
             "X-Model": alias,
             "X-Provider": provider,
             "X-Route-Tier": plan.tier,
-            "X-Fallback-Chain": chain_string(attempts),
-            "X-Attempts": str(
-                sum(attempt.outcome != "skipped" for attempt in attempts)
-            ),
+            "X-Fallback-Chain": st.fallback_chain,
+            "X-Attempts": str(st.attempts),
             "X-Cost": f"{cost:.6f}",
             "X-Usage-Estimated": str(estimated).lower(),
         }
@@ -569,8 +565,8 @@ async def chat_completions(
         prompt_tokens,
         completion_tokens,
         cost,
-        cache_status=request.state.cache_status,
-        saved_usd=request.state.saved_usd,
+        cache_status=st.cache_status,
+        saved_usd=st.saved_usd,
     )
 
 

@@ -26,9 +26,13 @@ def openai_error(
     code: int | str,
     headers: Mapping[str, str] | None = None,
 ) -> JSONResponse:
+    # X-Gateway-Error lets the observability middleware record error_code
+    # for every error path without each handler having to set it.
+    merged = dict(headers) if headers else {}
+    merged["X-Gateway-Error"] = str(code)
     return JSONResponse(
         status_code=status,
-        headers=dict(headers) if headers else None,
+        headers=merged,
         content={
             "error": {
                 "message": message,

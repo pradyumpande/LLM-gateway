@@ -9,8 +9,8 @@ from app.auth import AuthContext
 _SPEND_TTL_SECONDS = 40 * 24 * 60 * 60
 
 
-def current_month() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m")
+def current_month(now: Optional[datetime] = None) -> str:
+    return (now or datetime.now(timezone.utc)).strftime("%Y-%m")
 
 
 def spend_key(team_id: int, month: Optional[str] = None) -> str:
@@ -76,3 +76,37 @@ async def record_spend(
                 raise
 
     return new_spend
+
+
+async def reseed_spend(db: Any, redis: Any) -> int:
+    """Rebuild this month's Redis spend counters from usage_logs.
+
+    Redis can restart and forget the counters; usage_logs is the source of
+    truth. NX means a live counter is never overwritten. Returns how many
+    counters were (re)created.
+
+    Limit: rows still queued in the usage writer (or dropped) are not in the
+    table yet, so a reseeded counter can be slightly low. Budgets are soft limits.
+    """
+    now = datetime.now(timezone.utc)
+    month = current_month(now)
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    rows = await db.fetch(
+        """
+        SELECT team_id, COALESCE(SUM(cost_usd), 0) AS spent
+        FROM usage_logs
+        WHERE team_id IS NOT NULL AND ts >= $1
+        GROUP BY team_id
+        """,
+        month_start,
+    )
+    seeded = 0
+    for row in rows:
+        created = await redis.set(
+            spend_key(row["team_id"], month),
+            format(row["spent"], "f"),
+            nx=True,
+            ex=_SPEND_TTL_SECONDS,
+        )
+        seeded += bool(created)
+    return seeded

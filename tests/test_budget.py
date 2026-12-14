@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from app.auth import AuthContext
-from app.budget import check_budget, record_spend, spend_key
+from app.budget import check_budget, current_month, record_spend, reseed_spend, spend_key
 
 
 def _context(budget=Decimal("10")):
@@ -90,3 +90,32 @@ def test_record_spend_only_audits_once_when_warning_guard_exists():
     )
 
     database.execute.assert_not_awaited()
+
+
+def test_reseed_spend_rebuilds_missing_counters_without_overwriting_live_ones():
+    db = SimpleNamespace(
+        fetch=AsyncMock(
+            return_value=[
+                {"team_id": 5, "spent": Decimal("1.250000")},
+                {"team_id": 6, "spent": Decimal("0.500000")},
+            ]
+        )
+    )
+    # team 5's key is missing (created), team 6 already has a live counter (NX refuses)
+    redis = SimpleNamespace(set=AsyncMock(side_effect=[True, None]))
+
+    seeded = asyncio.run(reseed_spend(db, redis))
+
+    assert seeded == 1
+    query, month_start = db.fetch.await_args.args
+    assert "FROM usage_logs" in query and "team_id IS NOT NULL" in query
+    assert month_start.day == 1 and month_start.hour == 0
+    assert current_month(month_start) == current_month()
+    month = current_month()
+    redis.set.assert_any_await(
+        f"spend:5:{month}", "1.250000", nx=True, ex=40 * 24 * 60 * 60
+    )
+    redis.set.assert_any_await(
+        f"spend:6:{month}", "0.500000", nx=True, ex=40 * 24 * 60 * 60
+    )
+

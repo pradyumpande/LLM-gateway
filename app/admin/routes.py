@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.auth import generate_key, hash_key, key_prefix
+from app.budget import reseed_spend
 from app.config import Settings
 from app.router.classifier import classify_request
 
@@ -103,6 +104,13 @@ async def logging_stats(request: Request) -> dict:
         "usage": usage.stats() if usage is not None else None,
         "audit": audit.stats() if audit is not None else None,
     }
+
+
+@router.post("/spend/reseed")
+async def reseed_spend_counters(request: Request) -> dict[str, int]:
+    """Recreate missing Redis spend counters from usage_logs (e.g. after a Redis outage)."""
+    state = request.app.state
+    return {"seeded": await reseed_spend(state.db, state.redis)}
 
 
 @router.post("/teams")

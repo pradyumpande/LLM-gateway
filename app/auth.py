@@ -54,7 +54,7 @@ async def authenticate(request: Request) -> AuthContext:
 
     if cached is not None:
         try:
-            return AuthContext.model_validate_json(cached)
+            return _remember(request, AuthContext.model_validate_json(cached))
         except ValidationError:
             await redis.delete(cache_key)
 
@@ -79,4 +79,11 @@ async def authenticate(request: Request) -> AuthContext:
 
     context = AuthContext.model_validate(dict(row))
     await redis.set(cache_key, context.model_dump_json(), ex=60)
+    return _remember(request, context)
+
+
+def _remember(request: Request, context: AuthContext) -> AuthContext:
+    """Tag the request with who made it, for the usage log."""
+    request.state.team_id = context.team_id
+    request.state.key_id = context.key_id
     return context

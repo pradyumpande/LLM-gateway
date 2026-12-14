@@ -11,3 +11,4 @@ redis
 presidio-analyzer
 fastembed
 qdrant-client
+opentelemetry-api
