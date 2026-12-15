@@ -52,11 +52,17 @@ def _reap(task: asyncio.Task) -> None:
         task.exception()  # mark as retrieved: no "exception was never retrieved"
 
 
-async def create_pool(dsn: str, *, max_size: int = 10, **kwargs) -> asyncpg.Pool:
-    return await asyncpg.create_pool(dsn, min_size=1, max_size=max_size, **kwargs)
-
-
-async def create_log_pool(dsn: str, max_size: int) -> asyncpg.Pool:
-    """Small pool used only by background writers, so a slow log insert can
-    never starve the request path (auth, budget) of connections."""
-    return await create_pool(dsn, max_size=max_size, command_timeout=20)
+async def create_pool(dsn: str, *, max_size: int, pooler: bool = False) -> asyncpg.Pool:
+    """Used for both pools: the main one (request path) and the small log pool
+    (background writers), so a slow log insert never starves auth of connections."""
+    return await asyncpg.create_pool(
+        dsn,
+        min_size=1,
+        max_size=max_size,
+        timeout=10,  # connect
+        command_timeout=20,
+        # drop idle connections before a serverless database suspends under them
+        max_inactive_connection_lifetime=240,
+        # pgbouncer in transaction mode cannot use prepared statements
+        statement_cache_size=0 if pooler else 100,
+    )

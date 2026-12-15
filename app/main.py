@@ -20,7 +20,7 @@ from app.admin.routes import router as admin_router
 from app.audit import AuditWriter, audit, set_writer
 from app.auth import AuthContext, authenticate
 from app.budget import check_budget, current_month, record_spend, reseed_spend
-from app.cache.embedder import FastEmbedEmbedder
+from app.cache.embedder import FastEmbedEmbedder, GeminiEmbedder
 from app.cache.policy import build_cache_info
 from app.cache.semantic import SemanticCache, collection_name
 from app.cache.service import CacheService, cleanup_loop, materialise
@@ -52,6 +52,10 @@ class ChatRequest(BaseModel):
     model: str
     messages: list[dict]
     stream: bool = False
+
+
+QDRANT_STARTUP_ATTEMPTS = 5
+QDRANT_RETRY_DELAY_S = 2.0
 
 
 async def _drain_bg_tasks(tasks: set[asyncio.Task], timeout: float = 5.0) -> None:
@@ -118,7 +122,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         )
         app.state.bg_tasks = set()
 
-        db_pool = await db.create_pool(settings.database_url)
+        db_pool = await db.create_pool(
+            settings.database_url, max_size=settings.db_pool_max, pooler=settings.db_pooler
+        )
         stack.push_async_callback(db_pool.close)
         redis_connection = redis_client.create_client(settings.redis_url)
         stack.push_async_callback(redis_connection.aclose)
@@ -131,7 +137,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
         # Separate small pool for background writes (usage + audit), so slow log
         # inserts can never starve auth/budget queries of connections.
-        log_pool = await db.create_log_pool(settings.database_url, settings.log_pool_max)
+        log_pool = await db.create_pool(
+            settings.database_url, max_size=settings.log_pool_max, pooler=settings.db_pooler
+        )
         stack.push_async_callback(log_pool.close)
         audit_writer = AuditWriter(log_pool, settings)
         audit_writer.start()
@@ -142,7 +150,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         usage.start()
         stack.push_async_callback(usage.stop, 10)
 
-        analyzer = await asyncio.to_thread(build_analyzer)
+        analyzer = await asyncio.to_thread(build_analyzer, settings.pii_mode)
         await asyncio.to_thread(
             analyzer.analyze,
             text="warm up 98765 43210",
@@ -156,35 +164,62 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         app.state.audit = audit_writer
         app.state.redis = redis_connection
         app.state.analyzer = analyzer
-        embedder = await asyncio.to_thread(
-            FastEmbedEmbedder,
-            settings.embed_model,
-            settings.fastembed_cache_dir,
-        )
+        # Semantic cache fails open: no working embedder or Qdrant -> exact cache only.
+        embedder = None
+        semantic_enabled = settings.semantic_enabled
+        if semantic_enabled:
+            try:
+                if settings.embed_backend == "gemini":
+                    embedder = GeminiEmbedder(
+                        settings.gemini_api_key or "",
+                        settings.gemini_embed_model,
+                        settings.gemini_embed_dim,
+                    )
+                    stack.push_async_callback(embedder.aclose)
+                else:
+                    embedder = await asyncio.to_thread(
+                        FastEmbedEmbedder,
+                        settings.embed_model,
+                        settings.fastembed_cache_dir,
+                    )
+                vector = await asyncio.wait_for(embedder.embed("warm up"), 15)
+                if len(vector) != embedder.dim:
+                    raise RuntimeError("embedding dimension mismatch")
+            except Exception:
+                logger.error("embedder unavailable at startup: semantic cache DISABLED", exc_info=True)
+                semantic_enabled = False
+
         semantic = None
-        if settings.semantic_enabled:
+        if semantic_enabled:
             qdrant_client = AsyncQdrantClient(
                 url=settings.qdrant_url,
                 api_key=settings.qdrant_api_key or None,
                 timeout=5,
             )
             stack.push_async_callback(qdrant_client.close)
+            # embedder.name, not EMBED_MODEL: it names the collection, and vectors
+            # from different models (or dimensions) must never share one.
             semantic = SemanticCache(
                 qdrant_client,
-                collection_name(settings.embed_model),
+                collection_name(embedder.name),
                 embedder.dim,
                 settings.semantic_threshold,
                 settings.cache_ttl_seconds,
-                settings.embed_model,
+                embedder.name,
             )
-            try:
-                await semantic.ensure_collection()
-            except Exception:
-                logger.error(
-                    "Qdrant unavailable: semantic cache disabled; exact cache only",
-                    exc_info=True,
-                )
-                semantic = None
+            for attempt in range(QDRANT_STARTUP_ATTEMPTS):  # Qdrant may still be starting
+                try:
+                    await semantic.ensure_collection()
+                    break
+                except Exception:
+                    if attempt == QDRANT_STARTUP_ATTEMPTS - 1:
+                        logger.error(
+                            "Qdrant unavailable: semantic cache DISABLED; exact cache only",
+                            exc_info=True,
+                        )
+                        semantic = None
+                    else:
+                        await asyncio.sleep(QDRANT_RETRY_DELAY_S)
 
         app.state.cache = CacheService(
             app.state.redis,
@@ -208,11 +243,19 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
-app = FastAPI(title="LLM Gateway", lifespan=lifespan)
+_boot_settings = Settings()
+app = FastAPI(
+    title="LLM Gateway",
+    lifespan=lifespan,
+    # DOCS_ENABLED=false hides /docs and /openapi.json on a public deployment.
+    docs_url="/docs" if _boot_settings.docs_enabled else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if _boot_settings.docs_enabled else None,
+)
 app.add_middleware(ObservabilityMiddleware)
 # Added after the middleware, so the OTel server span is the outer layer and is
 # already active when ObservabilityMiddleware reads the trace id.
-tracer_provider = setup_tracing(app, Settings())
+tracer_provider = setup_tracing(app, _boot_settings)
 app.include_router(admin_router)
 logger = logging.getLogger(__name__)
 
@@ -683,6 +726,36 @@ async def chat_completions(
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+READY_PROBE_TIMEOUT_S = 5.0
+
+
+async def _probe(coro) -> str:
+    # bounded(), not wait_for: on a frozen database cancelling the query hangs too,
+    # and a readiness check must answer on time.
+    try:
+        await db.bounded(coro, READY_PROBE_TIMEOUT_S)
+        return "ok"
+    except Exception:
+        return "down"
+
+
+@app.get("/ready")  # deep check; /health stays shallow (no Redis/DB calls)
+async def ready(request: Request) -> JSONResponse:
+    st = request.app.state
+    pg, rd = await asyncio.gather(
+        _probe(st.db.fetchval("SELECT 1")), _probe(st.redis.ping())
+    )
+    semantic = st.cache.semantic if st.cache is not None else None
+    qd = await _probe(semantic.client.get_collections()) if semantic else "disabled"
+    body = {
+        "postgres": pg,
+        "redis": rd,
+        "qdrant": qd,
+        "usage_writer_healthy": st.usage.healthy,
+    }
+    return JSONResponse(body, status_code=200 if pg == rd == "ok" else 503)
 
 
 @app.get("/v1/models")

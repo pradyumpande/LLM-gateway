@@ -1,7 +1,9 @@
+from __future__ import annotations
+
 import asyncio
 from dataclasses import dataclass
 import time
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 from app.auth import AuthContext
 from app.config import Settings
@@ -12,8 +14,10 @@ from app.guardrails.pii import (
     mask_pii,
     total_text_chars,
 )
-from app.guardrails.recognizers import Recognition, recognize_pii
 from app.telemetry import stage
+
+if TYPE_CHECKING:  # the recognizers need Presidio: imported only by inspect_input()
+    from app.guardrails.recognizers import Recognition
 
 
 @dataclass(frozen=True)
@@ -152,6 +156,8 @@ def inspect_input(text: str, settings: Settings | None = None) -> LegacyGuardrai
             f"Input is {len(text)} characters; maximum is "
             f"{settings.max_input_chars}."
         )
+
+    from app.guardrails.recognizers import recognize_pii  # legacy path, full image only
 
     pii_matches = recognize_pii(text, settings.pii_score_threshold)
     masked_text, pii_matches = mask_pii(text, pii_matches)

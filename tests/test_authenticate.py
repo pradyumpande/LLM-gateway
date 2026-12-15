@@ -32,6 +32,14 @@ def _configure_auth_dependencies(monkeypatch, *, auth_row):
         lambda: SimpleNamespace(
             database_url="postgresql://test",
             log_pool_max=1,
+            db_pool_max=2,
+            db_pooler=False,
+            pii_mode="presidio",
+            embed_backend="fastembed",
+            gemini_embed_model="gemini-embedding-001",
+            gemini_embed_dim=768,
+            cache_redis_urls="",
+            docs_enabled=True,
             usage_queue_max=100,
             usage_batch_size=10,
             usage_flush_interval_s=0.1,
@@ -222,6 +230,7 @@ def test_valid_key_authenticates_caches_context_and_proceeds(monkeypatch):
 def test_database_down_on_cache_miss_returns_503_not_500(monkeypatch):
     database, redis = _configure_auth_dependencies(monkeypatch, auth_row=None)
     database.fetchrow.side_effect = ConnectionRefusedError("db down")
+    monkeypatch.setattr(auth_module, "AUTH_DB_RETRY_DELAY_S", 0)
 
     with TestClient(main.app) as client:
         response = client.post(
@@ -231,9 +240,10 @@ def test_database_down_on_cache_miss_returns_503_not_500(monkeypatch):
         )
 
     assert response.status_code == 503
-    assert response.json()["error"]["code"] == "auth_unavailable"
-    assert response.headers["Retry-After"] == "5"
-    assert response.headers["X-Gateway-Error"] == "auth_unavailable"
+    assert response.json()["error"]["code"] == "db_unavailable"
+    assert response.headers["Retry-After"] == "2"
+    assert response.headers["X-Gateway-Error"] == "db_unavailable"
+    assert database.fetchrow.await_count == 2  # retried once before giving up
     redis.set.assert_not_awaited()  # an outage must not be cached as "invalid key"
 
 
@@ -245,6 +255,7 @@ def test_frozen_database_times_out_to_503(monkeypatch):
 
     database.fetchrow.side_effect = hang
     monkeypatch.setattr(auth_module, "AUTH_DB_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(auth_module, "AUTH_DB_RETRY_DELAY_S", 0)
 
     with TestClient(main.app) as client:
         response = client.post(
@@ -254,5 +265,24 @@ def test_frozen_database_times_out_to_503(monkeypatch):
         )
 
     assert response.status_code == 503
-    assert response.json()["error"]["code"] == "auth_unavailable"
+    assert response.json()["error"]["code"] == "db_unavailable"
     redis.set.assert_not_awaited()
+
+
+def test_cold_database_succeeds_on_the_retry(monkeypatch):
+    """A serverless database that refuses the first connection (still waking)."""
+    row = {"team_id": 1, "key_id": 2, "team_name": "cold", "rpm": 60, "burst": 10,
+           "budget_usd": Decimal("10"), "pii_action": "mask", "output_action": "flag"}
+    database, _ = _configure_auth_dependencies(monkeypatch, auth_row=row)
+    database.fetchrow.side_effect = [ConnectionRefusedError("waking up"), row]
+    monkeypatch.setattr(auth_module, "AUTH_DB_RETRY_DELAY_S", 0)
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer gw_some-key"},
+            json={"model": "no-such-model", "messages": [{"role": "user", "content": "hi"}]},
+        )
+
+    assert response.status_code == 404  # authenticated, then the unknown model is rejected
+    assert database.fetchrow.await_count == 2

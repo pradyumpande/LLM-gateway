@@ -467,8 +467,9 @@ at concurrency 20, using one key that was in the auth cache:
 D is why logging is never on the request path. While Postgres is away the only
 request-path dependency is **auth on a cache miss**: keys are cached in Redis
 for 60 s after their first lookup, and that entry is not refreshed on hits.
-Uncached keys get `503 auth_unavailable` with `Retry-After: 5`. Auth gives up
-after 5 s even on a frozen database, which would otherwise hang the request.
+Uncached keys get `503 db_unavailable` with `Retry-After: 2`. The key lookup is
+retried once after 0.5 s (a serverless database may be waking up), and each try
+gives up after 5 s, even on a frozen database that would otherwise hang the request.
 Jaeger being down (Step 8) does not affect requests either.
 
 Monthly spend counters live in Redis and are rebuilt from `usage_logs` at
