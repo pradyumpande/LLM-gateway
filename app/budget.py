@@ -4,6 +4,7 @@ from typing import Any, Optional
 
 from app.audit import audit
 from app.auth import AuthContext
+from app.telemetry import stage
 
 
 _SPEND_TTL_SECONDS = 40 * 24 * 60 * 60
@@ -26,22 +27,23 @@ async def check_budget(
     ctx: AuthContext,
     month: Optional[str] = None,
 ) -> tuple[bool, str, float]:
-    month = month or current_month()
-    key = spend_key(ctx.team_id, month)
-    spent = float(await redis.get(key) or 0)
-    available = spent < float(ctx.budget_usd)
-    if not available:
-        # At most one audit row per team per hour, not one per rejected request.
-        if await redis.set(
-            f"alert:budget_exceeded:{ctx.team_id}:{month}", 1, nx=True, ex=3600
-        ):
-            await audit(
-                None,
-                f"team:{ctx.team_id}",
-                "budget_exceeded",
-                {"budget_usd": str(ctx.budget_usd), "spent_usd": f"{spent:.6f}"},
-            )
-    return available, key, spent
+    with stage("budget"):
+        month = month or current_month()
+        key = spend_key(ctx.team_id, month)
+        spent = float(await redis.get(key) or 0)
+        available = spent < float(ctx.budget_usd)
+        if not available:
+            # At most one audit row per team per hour, not one per rejected request.
+            if await redis.set(
+                f"alert:budget_exceeded:{ctx.team_id}:{month}", 1, nx=True, ex=3600
+            ):
+                await audit(
+                    None,
+                    f"team:{ctx.team_id}",
+                    "budget_exceeded",
+                    {"budget_usd": str(ctx.budget_usd), "spent_usd": f"{spent:.6f}"},
+                )
+        return available, key, spent
 
 
 async def record_spend(
@@ -51,33 +53,34 @@ async def record_spend(
     month: str,
     cost: Decimal,
 ) -> float:
-    key = spend_key(ctx.team_id, month)
-    new_spend = float(
-        await redis.incrbyfloat(key, format(cost, "f"))
-    )
-    await redis.expire(key, _SPEND_TTL_SECONDS)
-
-    if new_spend >= float(ctx.budget_usd) * 0.8:
-        alert_created = await redis.set(
-            alert_key(ctx.team_id, month),
-            "1",
-            nx=True,
-            ex=_SPEND_TTL_SECONDS,
+    with stage("spend"):
+        key = spend_key(ctx.team_id, month)
+        new_spend = float(
+            await redis.incrbyfloat(key, format(cost, "f"))
         )
-        if alert_created:
-            await audit(
-                db,
-                f"team:{ctx.team_id}",
-                "budget_80_percent",
-                {
-                    "team_id": ctx.team_id,
-                    "month": month,
-                    "spend_usd": f"{new_spend:.6f}",
-                    "budget_usd": str(ctx.budget_usd),
-                },
-            )
+        await redis.expire(key, _SPEND_TTL_SECONDS)
 
-    return new_spend
+        if new_spend >= float(ctx.budget_usd) * 0.8:
+            alert_created = await redis.set(
+                alert_key(ctx.team_id, month),
+                "1",
+                nx=True,
+                ex=_SPEND_TTL_SECONDS,
+            )
+            if alert_created:
+                await audit(
+                    db,
+                    f"team:{ctx.team_id}",
+                    "budget_80_percent",
+                    {
+                        "team_id": ctx.team_id,
+                        "month": month,
+                        "spend_usd": f"{new_spend:.6f}",
+                        "budget_usd": str(ctx.budget_usd),
+                    },
+                )
+
+        return new_spend
 
 
 async def reseed_spend(db: Any, redis: Any) -> int:

@@ -159,6 +159,7 @@ def test_logging_stats_reports_writer_counters(admin_client):
     assert body["audit"]["healthy"] is True
     assert body["usage"] == {
         "queue_depth": 0,
+        "in_flight": 0,
         "written": 0,
         "dropped": 0,
         "failed_batches": 0,

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import secrets
 from decimal import Decimal
@@ -12,6 +13,7 @@ from app.auth import generate_key, hash_key, key_prefix
 from app.budget import reseed_spend
 from app.cache.service import purge_team_cache
 from app.config import Settings
+from app.prompts import MAX_TEXT_CHARS, NAME_PATTERN
 from app.router.classifier import classify_request
 
 
@@ -59,6 +61,11 @@ class TeamUpdate(BaseModel):
     burst: Optional[int] = Field(default=None, gt=0)
     pii_action: Optional[PiiAction] = None
     output_action: Optional[OutputAction] = None
+
+
+class PromptCreate(BaseModel):
+    name: str = Field(pattern=NAME_PATTERN)
+    text: str = Field(min_length=1, max_length=MAX_TEXT_CHARS)
 
 
 router = APIRouter(
@@ -189,6 +196,49 @@ async def create_team(team: TeamCreate, request: Request) -> dict:
         {"team_id": row["id"], **_as_strings(team.model_dump())},
     )
     return dict(row)
+
+
+_INSERT_PROMPT = """
+    INSERT INTO prompts (name, version, text)
+    SELECT $1, COALESCE(MAX(version), 0) + 1, $2 FROM prompts WHERE name = $1
+    RETURNING version, created_at
+"""
+
+
+@router.post("/prompts")
+async def create_prompt(prompt: PromptCreate, request: Request) -> dict:
+    """Store a new version of a prompt. Versions are never edited."""
+    db = request.app.state.db
+    for attempt in range(2):  # two concurrent creates can pick the same version
+        try:
+            row = await db.fetchrow(_INSERT_PROMPT, prompt.name, prompt.text)
+            break
+        except asyncpg.UniqueViolationError as exc:
+            if attempt:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Concurrent update of prompt {prompt.name!r}; retry.",
+                ) from exc
+    store = getattr(request.app.state, "prompts", None)
+    if store is not None:
+        store.forget(prompt.name)  # "latest" moves now, not after the cache TTL
+    await audit_now(
+        ADMIN_ACTOR,
+        "prompt_created",
+        {
+            "name": prompt.name,
+            "version": row["version"],
+            "chars": len(prompt.text),
+            # identifies the exact text without copying it into the audit log
+            "text_sha256": hashlib.sha256(prompt.text.encode()).hexdigest(),
+        },
+    )
+    return {
+        "name": prompt.name,
+        "version": row["version"],
+        "ref": f"{prompt.name}@v{row['version']}",
+        "created_at": row["created_at"],
+    }
 
 
 @router.patch("/teams/{team_id}")

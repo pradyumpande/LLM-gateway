@@ -1,11 +1,22 @@
 import hashlib
+import logging
 import secrets
 from decimal import Decimal
 
 from fastapi import Request
 from pydantic import BaseModel, ValidationError
 
+from app.db import DB_UNAVAILABLE, bounded
 from app.errors import OpenAIAPIError
+from app.telemetry import stage
+
+log = logging.getLogger("gateway.auth")
+
+# A key lookup that takes longer than this is treated as "database away".
+# Without it a frozen database (connections hang, not refused) would hang
+# every request whose key is not in the 60 s auth cache.
+AUTH_DB_TIMEOUT_S = 5.0
+AUTH_RETRY_AFTER_S = 5
 
 
 def generate_key() -> str:
@@ -40,26 +51,52 @@ def _unauthorized() -> OpenAIAPIError:
     )
 
 
+def _auth_unavailable() -> OpenAIAPIError:
+    return OpenAIAPIError(
+        status=503,
+        message="Key verification is temporarily unavailable. Retry shortly.",
+        type="server_error",
+        code="auth_unavailable",
+        headers={"Retry-After": str(AUTH_RETRY_AFTER_S)},
+    )
+
+
 async def authenticate(request: Request) -> AuthContext:
-    authorization = request.headers.get("authorization")
-    parts = authorization.split() if authorization is not None else []
-    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
-        raise _unauthorized()
+    with stage("auth"):
+        authorization = request.headers.get("authorization")
+        parts = authorization.split() if authorization is not None else []
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
+            raise _unauthorized()
 
-    hashed_key = hash_key(parts[1])
-    cache_key = f"auth:{hashed_key}"
-    redis = request.app.state.redis
-    cached = await redis.get(cache_key)
-    if cached == "invalid" or cached == b"invalid":
-        raise _unauthorized()
+        hashed_key = hash_key(parts[1])
+        cache_key = f"auth:{hashed_key}"
+        redis = request.app.state.redis
+        cached = await redis.get(cache_key)
+        if cached == "invalid" or cached == b"invalid":
+            raise _unauthorized()
 
-    if cached is not None:
+        if cached is not None:
+            try:
+                return _remember(request, AuthContext.model_validate_json(cached))
+            except ValidationError:
+                await redis.delete(cache_key)
+
         try:
-            return _remember(request, AuthContext.model_validate_json(cached))
-        except ValidationError:
-            await redis.delete(cache_key)
+            row = await bounded(_lookup(request.app.state.db, hashed_key), AUTH_DB_TIMEOUT_S)
+        except DB_UNAVAILABLE as exc:
+            log.warning("key lookup failed, database unavailable: %s", type(exc).__name__)
+            raise _auth_unavailable() from exc
+        if row is None:
+            await redis.set(cache_key, "invalid", ex=10)
+            raise _unauthorized()
 
-    row = await request.app.state.db.fetchrow(
+        context = AuthContext.model_validate(dict(row))
+        await redis.set(cache_key, context.model_dump_json(), ex=60)
+        return _remember(request, context)
+
+
+async def _lookup(db, hashed_key: str):
+    return await db.fetchrow(
         """
         SELECT api_keys.team_id AS team_id,
                api_keys.id AS key_id,
@@ -75,13 +112,6 @@ async def authenticate(request: Request) -> AuthContext:
         """,
         hashed_key,
     )
-    if row is None:
-        await redis.set(cache_key, "invalid", ex=10)
-        raise _unauthorized()
-
-    context = AuthContext.model_validate(dict(row))
-    await redis.set(cache_key, context.model_dump_json(), ex=60)
-    return _remember(request, context)
 
 
 def _remember(request: Request, context: AuthContext) -> AuthContext:

@@ -9,6 +9,7 @@ from app.providers.openai_compat import OpenAICompatProvider, StreamHandle
 from app.router.breaker import BreakerRegistry
 from app.router.classifier import classify_request
 from app.router.executor import Executor
+from app.router.experiments import pick_variant
 
 
 class ModelNotFound(Exception):
@@ -21,6 +22,7 @@ class RoutePlan:
     tier: str
     score: int | None
     reasons: list[str]
+    variant: str | None = None  # "experiment:variant" when an A/B test chose the order
 
 
 class Router:
@@ -34,6 +36,9 @@ class Router:
         self.models = cfg.models
         self.tiers = cfg.routing.tiers
         self.strong_threshold = cfg.routing.strong_threshold
+        self.experiments = {  # tier -> (name, experiment); validated: one per tier
+            exp.applies_to_tier: (name, exp) for name, exp in cfg.experiments.items()
+        }
         self.stream_first_chunk_timeout_s = settings.stream_first_chunk_timeout_s
         self.adapters = {
             name: OpenAICompatProvider(name, provider, api_key, http_client)
@@ -62,29 +67,46 @@ class Router:
             hedge_default_delay_s=settings.hedge_default_delay_s,
         )
 
-    def plan(self, payload: dict[str, Any]) -> RoutePlan:
+    def plan(self, payload: dict[str, Any], request_id: str | None = None) -> RoutePlan:
         requested = payload["model"]
         if requested == "auto":
             decision = classify_request(payload, self.strong_threshold)
-            return RoutePlan(
-                self.tiers[decision.tier],
-                decision.tier,
-                decision.score,
-                decision.reasons,
+            return self._experiment(
+                RoutePlan(
+                    self.tiers[decision.tier],
+                    decision.tier,
+                    decision.score,
+                    decision.reasons,
+                ),
+                request_id,
             )
         if requested in self.tiers:
-            return RoutePlan(
-                self.tiers[requested],
-                requested,
-                None,
-                ["explicit_tier"],
+            return self._experiment(
+                RoutePlan(
+                    self.tiers[requested],
+                    requested,
+                    None,
+                    ["explicit_tier"],
+                ),
+                request_id,
             )
+        # Pinned models are never part of an experiment: the client chose the model.
         if requested in self.models:
             return RoutePlan([requested], "pinned", None, ["pinned_model"])
         available = ", ".join(["auto", *self.tiers, *sorted(self.models)])
         raise ModelNotFound(
             f"Unknown model {requested!r}. Available models: {available}."
         )
+
+    def _experiment(self, plan: RoutePlan, request_id: str | None) -> RoutePlan:
+        found = self.experiments.get(plan.tier)
+        if found is None or request_id is None:
+            return plan
+        name, exp = found
+        variant = pick_variant(name, exp, request_id)
+        plan.candidates = list(variant.candidates)
+        plan.variant = f"{name}:{variant.name}"
+        return plan
 
     async def chat(
         self,

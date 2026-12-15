@@ -166,6 +166,9 @@ def _test_cost(alias, prompt_tokens, completion_tokens):
 def _use_mock_models_config(monkeypatch, *, cheap_candidates=None):
     models_path = Path(__file__).parents[1] / "config" / "models.mock.yaml"
     config = load_yaml_models_config(models_path)
+    # The A/B experiment picks a variant from the (random) request ID, which
+    # would make these routing assertions flaky; tests/test_experiments.py covers it.
+    config.experiments.clear()
     if cheap_candidates is not None:
         config.routing.tiers["cheap"] = cheap_candidates
     monkeypatch.setenv("MOCK_API_KEY", "test-mock-key")

@@ -6,3 +6,6 @@
 __pycache__/
 *.py[cod]
 .cache/
+
+# demo keys created by scripts/seed_demo.py (live API keys)
+demo_keys.json

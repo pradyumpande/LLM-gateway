@@ -12,8 +12,9 @@ class OpenAIAPIError(HTTPException):
         message: str,
         type: str,
         code: int | str,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
-        super().__init__(status_code=status, detail=message)
+        super().__init__(status_code=status, detail=message, headers=dict(headers or {}))
         self.message = message
         self.type = type
         self.code = code

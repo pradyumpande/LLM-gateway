@@ -69,9 +69,12 @@ class ObservabilityMiddleware:
                     headers["X-Injection-Flag"] = "true"
                 seen["error_code"] = headers.get("x-gateway-error")
             elif message["type"] == "http.response.body" and not message.get("more_body", False):
-                # Last byte sent. BackgroundTasks (cache store) run AFTER this,
-                # so they must not count towards latency.
+                # Last byte. BackgroundTasks (cache store) run AFTER this, so they
+                # must not count towards latency.
                 seen["t_end"] = time.perf_counter()
+                # The OTel server span ends when this message is sent, so enrich
+                # it now; request.state is complete by this point.
+                _annotate_span(span, state, seen["status"], seen["error_code"])
             await send(message)
 
         crashed = False
@@ -81,13 +84,15 @@ class ObservabilityMiddleware:
             crashed = True
             raise
         finally:
+            if crashed:  # no response passed through send_wrapper yet
+                _annotate_span(span, state, 500, "internal_error")
             if scope["path"].startswith("/v1/"):  # only LLM traffic is "usage"
                 try:
-                    self._finish(scope, state, ts, t_start, seen, crashed, trace_id, span)
+                    self._finish(scope, state, ts, t_start, seen, crashed, trace_id)
                 except Exception:
                     log.exception("failed to build usage record")
 
-    def _finish(self, scope, state, ts, t_start, seen, crashed, trace_id, span):
+    def _finish(self, scope, state, ts, t_start, seen, crashed, trace_id):
         status = seen["status"] if seen["status"] is not None else (500 if crashed else 499)
         latency_ms = int(((seen["t_end"] or time.perf_counter()) - t_start) * 1000)
         g = state.get
@@ -136,15 +141,21 @@ class ObservabilityMiddleware:
         if usage:
             usage.log(rec)
 
-        if span.is_recording():  # enrich the trace's root span (no content!)
-            for key, value in (
-                ("gw.team_id", rec.team_id),
-                ("gw.model_used", rec.model_used),
-                ("gw.provider", rec.provider),
-                ("gw.cache_status", rec.cache_status),
-                ("gw.route_tier", rec.route_tier),
-                ("gw.status", status),
-                ("gw.fallback_chain", rec.fallback_chain),
-            ):
-                if value is not None:
-                    span.set_attribute(key, value)
+
+def _annotate_span(span, state: dict, status, header_error_code=None) -> None:
+    """Copy request.state onto the trace's root span: IDs and statuses, no content."""
+    if not span.is_recording():
+        return
+    for key, value in (
+        ("gw.team_id", state.get("team_id")),
+        ("gw.model_used", state.get("model_used")),
+        ("gw.provider", state.get("provider")),
+        ("gw.cache_status", state.get("cache_status")),
+        ("gw.route_tier", state.get("route_tier")),
+        ("gw.status", status),
+        ("gw.fallback_chain", _cut(state.get("fallback_chain"), 500)),
+        ("gw.output_action", state.get("output_action")),
+        ("gw.error_code", state.get("error_code") or header_error_code),
+    ):
+        if value is not None:
+            span.set_attribute(key, value)

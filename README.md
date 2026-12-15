@@ -451,7 +451,25 @@ separation.
 Every `/v1` request becomes one `usage_logs` row (IDs, aliases, token counts,
 cost, latency, flags; never prompt or response text). Rows are written in the
 background in batches, so the request path never waits on Postgres. Counters
-(queued, written, dropped, lost) are at `GET /admin/logging`.
+are at `GET /admin/logging`: `queue_depth` + `in_flight` is everything not yet
+written; `dropped` (queue full) and `lost` (shutdown) count what never will be.
+
+**When Postgres fails.** These were measured on the mock setup with 100 requests
+at concurrency 20, using one key that was in the auth cache:
+
+| Experiment | Requests | Log rows |
+|---|---|---|
+| A. `docker compose stop postgres` | 100/100 `200`; p50 655 ms vs 578–661 ms baseline | 105 waited in memory; all written ~11 s after `start` (backoff), 0 dropped |
+| B. `docker compose pause postgres` (connections hang) | 100/100 `200`; p50 606 ms vs 665 ms baseline | first batch failed after the 15 s command timeout; all written ~3 s after `unpause` |
+| C. B's traffic, but `USAGE_QUEUE_MAX=50`, 200 requests, Postgres stopped | 200/200 `200` | queue held at 50 (memory bounded by maxsize + batch_size); dropped 139; after recovery rows added = 201 sent − 139 dropped |
+| D. Same as B, but the row is inserted *before* the response is sent | **100/100 timed out** (30 s client limit); the burst took 167 s instead of 4 s | 35 of 101 rows landed, the rest vanished uncounted |
+
+D is why logging is never on the request path. While Postgres is away the only
+request-path dependency is **auth on a cache miss**: keys are cached in Redis
+for 60 s after their first lookup, and that entry is not refreshed on hits.
+Uncached keys get `503 auth_unavailable` with `Retry-After: 5`. Auth gives up
+after 5 s even on a frozen database, which would otherwise hang the request.
+Jaeger being down (Step 8) does not affect requests either.
 
 Monthly spend counters live in Redis and are rebuilt from `usage_logs` at
 startup or with `POST /admin/spend/reseed`. Rows still queued or dropped are
@@ -467,7 +485,7 @@ Invoke-RestMethod "http://127.0.0.1:8000/admin/audit/verify" -Headers @{"X-Admin
 ```
 
 Events: `team_created`, `team_updated`, `key_created`, `key_revoked`,
-`cache_purged` (admin actions, written synchronously), and `guardrail_block`,
+`cache_purged`, `prompt_created` (admin actions, written synchronously), and `guardrail_block`,
 `budget_80_percent`, `budget_exceeded` (request path, queued; `budget_exceeded`
 at most once per team per hour).
 
@@ -523,3 +541,157 @@ Gaps (by design, know them):
   ("stupid mistake" vs an insult). A classifier model is the upgrade. Keep
   patterns simple and bounded (no nested quantifiers): a catastrophic regex can
   freeze a worker thread. Invalid patterns fail at startup.
+
+### Prompt versions
+
+System prompts are stored centrally and are immutable: a new text is a new
+version. Apply the table to an existing database once (new volumes run
+`db/init/` automatically):
+
+```powershell
+Get-Content db\init\003_prompts.sql | docker compose exec -T postgres psql -U gateway -d gateway
+```
+
+```powershell
+# create a version (returns {"version": 1, "ref": "support@v1", ...}); max 20,000 characters
+Invoke-RestMethod -Method Post http://127.0.0.1:8000/admin/prompts -Headers @{"X-Admin-Token"=$env:ADMIN_TOKEN} `
+  -ContentType application/json -Body '{"name":"support","text":"You are a concise support agent."}'
+```
+
+Clients add `"prompt": "support@v2"` (a fixed version) or `"prompt": "support"`
+(the latest) to a chat request. The gateway removes the field, which providers
+would reject, and prepends the text as a system message. It records
+`usage_logs.prompt_ref = "support@v2"` and audits `prompt_created` with a
+SHA-256 of the text, not the text itself.
+
+| Error | When |
+|---|---|
+| `404 prompt_not_found` | the name or version does not exist |
+| `400 invalid_prompt_ref` | not `name` or `name@vN` |
+| `503 prompt_store_unavailable` | Postgres unreachable (5 s limit) |
+
+- **Cache:** lookups are cached in-process for 30 s, including "not found".
+  Creating a version clears that name's entries in the same process. Other
+  worker processes can serve the old "latest" for up to 30 s, so pin
+  `@vN` when that matters.
+- **Response cache:** the system prompt is part of the cache key
+  (`context_hash`), so a new version starts with a cold cache.
+- **Not scanned:** the prompt text is added *after* the input guardrails. It is
+  admin-written and trusted, so it is not masked or checked for injection. It
+  still feeds routing (`auto`) and the cache key.
+
+### A/B routing
+
+`experiments` in `config/models.yaml` reorder a tier's candidates for a share
+of requests:
+
+```yaml
+experiments:
+  cheap_order_test:
+    applies_to_tier: cheap
+    variants:
+      - {name: control,   weight: 90, candidates: [groq-8b, gemini-flash-lite]}
+      - {name: treatment, weight: 10, candidates: [gemini-flash-lite, groq-8b]}
+```
+
+- **How a variant is picked:** a SHA-256 of `experiment:request_id` picks the
+  variant, so the same request ID always gets the same variant. A client that
+  sets `X-Request-Id` can therefore choose its arm.
+- **Which requests take part:** only tier plans (`auto`, `cheap`, `strong`).
+  Pinned models never do. While an experiment is active, its variants replace
+  the tier's candidate list.
+- **Checked at startup:** weights sum to 100, every alias exists, one experiment
+  per tier. Aliases without an API key are dropped from variants, as from tiers.
+- **What is logged:** `usage_logs.variant = "cheap_order_test:treatment"`.
+  Cache hits log no variant: they never ran a model. The **A/B variants**
+  Grafana table compares misses only.
+
+Mock run, 1,000 `cheap` requests:
+
+| variant | requests | avg cost | p50 latency | errors |
+|---|---|---|---|---|
+| control | 892 | $0.001392 | 924 ms | 0% |
+| treatment | 112 | $0.001398 | 850 ms | 0% |
+
+The split was 89/11, and control was always served by cheap-a, treatment by
+cheap-b. The two mocks are nearly identical, so the gap in latency is noise
+from CPU load, not a finding.
+
+**Caveat:** a 10% arm needs volume. Of 200 requests, about 20 go to treatment,
+which is far too few to conclude anything. Compare arms only after hundreds of
+misses each, and check that the difference is larger than run-to-run variation.
+
+### Dashboard (Grafana)
+
+`docker compose up -d` also starts Grafana on http://127.0.0.1:3000
+(admin/admin). The **Gateway DB** data source and the **LLM Gateway** dashboard
+are provisioned from `grafana/`; Grafana reaches Postgres as `postgres:5432`
+from inside Docker, logging in as the read-only `grafana_ro` role (it can read
+`usage_logs`, `audit_log` and `teams(id, name)`, never budgets or keys).
+
+The dashboard JSON is generated, so every panel is a readable SQL string:
+
+```powershell
+.\.venv313\Scripts\python.exe scripts\make_dashboard.py   # edit panels here, not in the JSON
+docker compose restart grafana
+```
+
+![LLM Gateway dashboard after the demo traffic](docs/grafana-dashboard.png)
+
+*Demo run on the mock providers (`scripts/seed_demo.py` + `scripts/mixed_traffic.py`):
+4 teams, ~260 requests including a provider outage, rate-limit bursts,
+blocked prompts and output-policy hits.*
+
+Notes:
+
+- **Spend per day is per UTC day**: `date_trunc` runs in the database session's
+  time zone (UTC).
+- **"Spend" is notional**: tokens x published prices. Free tiers bill $0, so it
+  is what the traffic *would* cost.
+- **Gateway overhead p95** uses only rows where the gateway did real work and
+  the provider answered once (cache miss, one attempt, non-stream, status 200).
+  It is the evidence for the "added latency" number.
+- **Percentiles are computed from raw rows** with `percentile_cont`. Fine at this
+  scale; at millions of rows pre-aggregate (a materialised view, or ClickHouse).
+- Panels show "No data" until there is traffic in the selected time range.
+
+### Tracing (OpenTelemetry + Jaeger)
+
+With `OTEL_ENABLED=true` (default) every request is a trace in Jaeger:
+http://127.0.0.1:16686, service `llm-gateway`. The response header
+`X-Trace-Id` and `usage_logs.trace_id` hold the same id, so a slow row in
+Grafana leads straight to its trace (`http://127.0.0.1:16686/trace/<trace_id>`).
+
+A cache miss reads as:
+
+```
+POST /v1/chat/completions          (root: gw.team_id, gw.model_used, gw.cache_status, ...)
+  gw.auth, gw.rate_limit, gw.budget
+  gw.guardrails.input  -> gw.guardrails.injection, gw.guardrails.pii
+  gw.route.plan
+  gw.cache.lookup      -> gw.cache.embed, gw.cache.qdrant
+  gw.provider.attempt  (one per attempt; failed ones are marked as errors)
+  gw.spend
+  gw.guardrails.output
+```
+
+**Gateway overhead = root duration − sum of `gw.provider.attempt`.** On the
+mock setup: miss 335 ms total / 217 ms provider = ~117 ms overhead (mostly the
+semantic cache lookup and PII scans); exact hit 24 ms total, no provider. With
+fallbacks the difference also includes the deliberate retry backoff.
+
+Under concurrent load (the demo traffic, 8 requests in flight) the overhead p95
+rises to roughly 0.9–1.4 s. The traces show why: Presidio scans (`gw.guardrails.pii`
+and, above all, `gw.guardrails.output`, up to ~1.1 s) are CPU-bound and share
+one process. Running more uvicorn workers is the first fix.
+
+Deliberate choices:
+
+- **httpx is not auto-instrumented.** That would add a `traceparent` header to
+  every provider request and leak internal trace ids to third parties; the
+  `gw.provider.attempt` spans carry the same information.
+- **Tracing never slows requests.** Spans are exported on a background thread
+  with a bounded queue; if Jaeger is down they are dropped with a warning.
+- **No content in spans**: ids, aliases, statuses and counts only.
+- `OTEL_SAMPLE_RATIO` (0–1) samples a share of traces; tests run with
+  `OTEL_ENABLED=false`.

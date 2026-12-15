@@ -10,6 +10,7 @@ from typing import Any
 
 from app.cache.policy import CacheInfo
 from app.cache.semantic import Hit, SemanticCache
+from app.telemetry import stage
 
 log = logging.getLogger("gateway.cache")
 
@@ -81,42 +82,43 @@ class CacheService:
         self.lookup_timeout_s = lookup_timeout_s
 
     async def lookup(self, info: CacheInfo) -> LookupResult:
-        if not info.read or not info.exact_key:
-            return LookupResult()
+        with stage("cache.lookup"):
+            if not info.read or not info.exact_key:
+                return LookupResult()
 
-        try:
-            raw = await asyncio.wait_for(
-                self.redis.get(info.exact_key),
-                timeout=self.lookup_timeout_s,
-            )
-            if raw:
-                entry = json.loads(raw)
-                if not valid_cache_entry(entry):
-                    raise ValueError("malformed or incomplete cache entry")
-                return LookupResult(
-                    kind="exact",
-                    entry=entry,
-                    age_s=int(time.time()) - entry["created_at"],
+            try:
+                raw = await asyncio.wait_for(
+                    self.redis.get(info.exact_key),
+                    timeout=self.lookup_timeout_s,
                 )
-        except Exception:
-            log.warning("exact cache lookup failed", exc_info=True)
+                if raw:
+                    entry = json.loads(raw)
+                    if not valid_cache_entry(entry):
+                        raise ValueError("malformed or incomplete cache entry")
+                    return LookupResult(
+                        kind="exact",
+                        entry=entry,
+                        age_s=int(time.time()) - entry["created_at"],
+                    )
+            except Exception:
+                log.warning("exact cache lookup failed", exc_info=True)
 
-        if (
-            self.semantic is None
-            or info.semantic_text is None
-            or info.params_hash is None
-            or info.context_hash is None
-            or info.num_sig is None
-        ):
-            return LookupResult()
-        try:
-            return await asyncio.wait_for(
-                self._semantic(info),
-                timeout=self.lookup_timeout_s,
-            )
-        except Exception:
-            log.warning("semantic cache lookup failed", exc_info=True)
-            return LookupResult()
+            if (
+                self.semantic is None
+                or info.semantic_text is None
+                or info.params_hash is None
+                or info.context_hash is None
+                or info.num_sig is None
+            ):
+                return LookupResult()
+            try:
+                return await asyncio.wait_for(
+                    self._semantic(info),
+                    timeout=self.lookup_timeout_s,
+                )
+            except Exception:
+                log.warning("semantic cache lookup failed", exc_info=True)
+                return LookupResult()
 
     async def _semantic(self, info: CacheInfo) -> LookupResult:
         if (
@@ -126,15 +128,17 @@ class CacheService:
             or info.num_sig is None
         ):
             return LookupResult()
-        vector = await self.embedder.embed(info.semantic_text)
-        hit: Hit | None = await self.semantic.lookup(
-            vector,
-            team_id=info.team_id,
-            model_requested=info.model_requested,
-            context_hash=info.context_hash,
-            params_hash=info.params_hash,
-            num_sig=info.num_sig,
-        )
+        with stage("cache.embed"):
+            vector = await self.embedder.embed(info.semantic_text)
+        with stage("cache.qdrant"):
+            hit: Hit | None = await self.semantic.lookup(
+                vector,
+                team_id=info.team_id,
+                model_requested=info.model_requested,
+                context_hash=info.context_hash,
+                params_hash=info.params_hash,
+                num_sig=info.num_sig,
+            )
         if hit is None:
             return LookupResult(vector=vector)
         if not valid_cache_entry(hit.payload):

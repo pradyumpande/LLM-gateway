@@ -1,3 +1,4 @@
+import asyncio
 import json
 from decimal import Decimal
 from types import SimpleNamespace
@@ -5,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 from fastapi.testclient import TestClient
 
+import app.auth as auth_module
 import app.main as main
 from app.auth import hash_key
 from app.config import ModelConfig, ModelsConfig, ProviderConfig, RoutingConfig
@@ -215,3 +217,42 @@ def test_valid_key_authenticates_caches_context_and_proceeds(monkeypatch):
         "output_action": "flag",
     }
     assert redis.set.await_args.kwargs == {"ex": 60}
+
+
+def test_database_down_on_cache_miss_returns_503_not_500(monkeypatch):
+    database, redis = _configure_auth_dependencies(monkeypatch, auth_row=None)
+    database.fetchrow.side_effect = ConnectionRefusedError("db down")
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer gw_some-key"},
+            json={"model": "groq-8b", "messages": [{"role": "user", "content": "hi"}]},
+        )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "auth_unavailable"
+    assert response.headers["Retry-After"] == "5"
+    assert response.headers["X-Gateway-Error"] == "auth_unavailable"
+    redis.set.assert_not_awaited()  # an outage must not be cached as "invalid key"
+
+
+def test_frozen_database_times_out_to_503(monkeypatch):
+    database, redis = _configure_auth_dependencies(monkeypatch, auth_row=None)
+
+    async def hang(*_args, **_kwargs):
+        await asyncio.sleep(10)
+
+    database.fetchrow.side_effect = hang
+    monkeypatch.setattr(auth_module, "AUTH_DB_TIMEOUT_S", 0.05)
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer gw_some-key"},
+            json={"model": "groq-8b", "messages": [{"role": "user", "content": "hi"}]},
+        )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "auth_unavailable"
+    redis.set.assert_not_awaited()

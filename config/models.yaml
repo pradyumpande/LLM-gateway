@@ -41,3 +41,13 @@ routing:
   tiers:
     cheap: [groq-8b, gemini-flash-lite, openrouter-free]
     strong: [groq-70b, gemini-flash, openrouter-free]
+
+# A/B tests on tier plans (auto/cheap/strong; never pinned models). A hash of
+# the request ID picks the variant; weights must sum to 100. Compare variants
+# on cache misses only (Grafana: "A/B variants").
+experiments:
+  cheap_order_test:
+    applies_to_tier: cheap
+    variants:
+      - {name: control,   weight: 90, candidates: [groq-8b, gemini-flash-lite]}
+      - {name: treatment, weight: 10, candidates: [gemini-flash-lite, groq-8b]}

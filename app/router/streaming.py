@@ -17,6 +17,7 @@ from app.router import RoutePlan, Router
 from app.router.errors import AllProvidersFailed
 from app.router.helpers import all_failed_response, note_attempts
 from app.router.classifier import message_text
+from app.telemetry import stage
 from app.usage.pricing import cost_usd
 
 
@@ -45,14 +46,20 @@ async def stream_response(
         "X-Cost": "unknown",
     }
 
+    async def attempt(candidate: str, timeout: float) -> StreamHandle:
+        # Covers opening the stream (headers + first chunk), not the whole body.
+        with stage(
+            "provider.attempt",
+            alias=candidate,
+            provider=router.alias_provider[candidate],
+            stream=True,
+        ):
+            return await router.open_stream(candidate, payload, timeout)
+
     try:
         alias, handle, attempts = await router.executor.run(
             plan.candidates,
-            lambda candidate, timeout: router.open_stream(
-                candidate,
-                payload,
-                timeout,
-            ),
+            attempt,
             deadline,
         )
     except ProviderError as error:

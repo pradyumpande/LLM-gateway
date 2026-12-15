@@ -19,22 +19,13 @@ import logging
 import random
 import time
 
-import asyncpg
+from app.db import DB_UNAVAILABLE
 
 log = logging.getLogger("gateway.writer")
 
 _STOP = object()  # sentinel that wakes the worker at shutdown
 
-TRANSIENT = (  # the database is away: wait and retry
-    OSError,
-    asyncio.TimeoutError,
-    TimeoutError,
-    asyncpg.exceptions.PostgresConnectionError,
-    asyncpg.exceptions.InterfaceError,
-    asyncpg.exceptions.CannotConnectNowError,
-    asyncpg.exceptions.TooManyConnectionsError,
-    asyncpg.exceptions.OperatorInterventionError,
-)
+TRANSIENT = DB_UNAVAILABLE  # the database is away: wait and retry
 
 _POLL_S = 0.05
 _MAX_BACKOFF_S = 30.0
@@ -50,6 +41,7 @@ class BatchWriter:
         self.flush_interval_s = flush_interval_s
         self.q: asyncio.Queue = asyncio.Queue(maxsize=maxsize)
         self.written = self.dropped = self.failed_batches = self.poisoned = self.lost = 0
+        self.in_flight = 0  # taken off the queue (being batched or written), not yet done
         self.healthy = True
         self._task: asyncio.Task | None = None
         self._stopping = False
@@ -117,6 +109,7 @@ class BatchWriter:
     def stats(self) -> dict:
         return {
             "queue_depth": self.q.qsize(),
+            "in_flight": self.in_flight,
             "written": self.written,
             "dropped": self.dropped,
             "failed_batches": self.failed_batches,
@@ -132,7 +125,7 @@ class BatchWriter:
                 return
             batch: list = []
             try:
-                batch, saw_stop = await self._collect()
+                batch, saw_stop = await self._collect(batch)
                 if batch:
                     await self._flush(batch)
                 if saw_stop:
@@ -143,10 +136,16 @@ class BatchWriter:
             except Exception:
                 log.exception("%s writer loop error", self.name)
                 await asyncio.sleep(1)
+            finally:
+                self.in_flight = 0
 
-    async def _collect(self) -> tuple[list, bool]:
+    async def _collect(self, batch: list) -> tuple[list, bool]:
         """Wait for one record, then gather more until the batch is full,
         the flush interval passes, or shutdown begins.
+
+        Fills ``batch`` in place, so the caller can still count it if it is
+        cancelled half way; ``in_flight`` follows it, so queue_depth + in_flight
+        is everything not yet written.
 
         Uses get_nowait + a short poll instead of wait_for(queue.get()): on
         older Pythons wait_for could drop an item at the timeout boundary,
@@ -154,8 +153,10 @@ class BatchWriter:
         """
         first = await self.q.get()
         if first is _STOP:
-            return [], True
-        batch, saw_stop = [first], False
+            return batch, True
+        batch.append(first)
+        self.in_flight = 1
+        saw_stop = False
         loop = asyncio.get_running_loop()
         end = loop.time() + self.flush_interval_s
         while len(batch) < self.batch_size:
@@ -170,6 +171,7 @@ class BatchWriter:
                 saw_stop = True
                 break
             batch.append(item)
+            self.in_flight = len(batch)
         return batch, saw_stop
 
     async def _flush(self, batch: list) -> None:

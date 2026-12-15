@@ -15,3 +15,10 @@ routing:
   tiers:
     cheap: [cheap-a, cheap-b]
     strong: [strong-b, strong-c]
+
+experiments:
+  cheap_order_test:
+    applies_to_tier: cheap
+    variants:
+      - {name: control,   weight: 90, candidates: [cheap-a, cheap-b]}
+      - {name: treatment, weight: 10, candidates: [cheap-b, cheap-a]}

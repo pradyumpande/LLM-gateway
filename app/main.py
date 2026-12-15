@@ -33,6 +33,7 @@ from app.errors import OpenAIAPIError, openai_error
 from app.guardrails.output import apply_output_policy, load_output_rules
 from app.guardrails.pii import build_analyzer
 from app.middleware import ObservabilityMiddleware
+from app.prompts import InvalidPromptRef, PromptStore
 from app.guardrails.pipeline import run_input_guardrails
 from app.providers.base import ProviderError
 from app.ratelimit import check_rate_limit
@@ -40,6 +41,7 @@ from app.router import ModelNotFound, Router
 from app.router.errors import AllProvidersFailed
 from app.router.helpers import all_failed_response, extract_usage, note_attempts
 from app.router.streaming import stream_response
+from app.telemetry import setup_tracing, stage
 from app.usage.logger import UsageLogger
 from app.usage.pricing import cost_usd
 
@@ -93,6 +95,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     #   stream finalizers -> cache cleanup -> qdrant -> usage writer
     #   -> audit writer -> log pool -> redis -> main db pool -> http client
     async with AsyncExitStack() as stack:
+        if tracer_provider is not None:
+            stack.callback(tracer_provider.force_flush)  # export pending spans on exit
         client = await stack.enter_async_context(httpx.AsyncClient())
         app.state.http_client = client
         app.state.db = None
@@ -102,6 +106,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         app.state.redis = None
         app.state.analyzer = None
         app.state.cache = None
+        app.state.prompts = None
         app.state.settings = settings
         app.state.models_config = models_config
         app.state.output_rules = output_rules
@@ -145,6 +150,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             entities=settings.pii_entities,
         )
         app.state.db = db_pool
+        app.state.prompts = PromptStore(db_pool)
         app.state.log_pool = log_pool
         app.state.usage = usage
         app.state.audit = audit_writer
@@ -204,6 +210,9 @@ logging.basicConfig(
 )
 app = FastAPI(title="LLM Gateway", lifespan=lifespan)
 app.add_middleware(ObservabilityMiddleware)
+# Added after the middleware, so the OTel server span is the outer layer and is
+# already active when ObservabilityMiddleware reads the trace id.
+tracer_provider = setup_tracing(app, Settings())
 app.include_router(admin_router)
 logger = logging.getLogger(__name__)
 
@@ -326,6 +335,37 @@ async def chat_completions(
         )
 
     payload = req.model_dump(exclude_none=True)
+    # "prompt" is a gateway field: it never reaches the provider.
+    prompt = None
+    ref = payload.pop("prompt", None)
+    if ref is not None:
+        try:
+            with stage("prompt.resolve"):
+                prompt = await request.app.state.prompts.resolve(ref)
+        except InvalidPromptRef as exc:
+            return _finish_chat_response(
+                openai_error(400, str(exc), "invalid_request_error", "invalid_prompt_ref"),
+                response, auth, req.model,
+            )
+        except db.DB_UNAVAILABLE as exc:
+            logger.warning("prompt lookup failed, database unavailable: %s", type(exc).__name__)
+            return _finish_chat_response(
+                openai_error(
+                    503,
+                    "Prompt lookup is temporarily unavailable. Retry shortly.",
+                    "server_error",
+                    "prompt_store_unavailable",
+                    headers={"Retry-After": "5"},
+                ),
+                response, auth, req.model,
+            )
+        if prompt is None:
+            return _finish_chat_response(
+                openai_error(404, f"Prompt {ref!r} not found.", "invalid_request_error", "prompt_not_found"),
+                response, auth, req.model,
+            )
+        st.prompt_ref = prompt.ref
+
     guard = await run_input_guardrails(payload, auth, request.app.state)
     st.pii_found = guard.pii_total > 0
     st.injection_flag = guard.injection_flagged
@@ -376,11 +416,17 @@ async def chat_completions(
         )
 
     payload = guard.payload
+    if prompt is not None:
+        # Added after the input guardrails: admin-written text is trusted, so it
+        # is neither scanned nor masked. It still feeds routing and the cache
+        # key (context_hash), so a new prompt version misses the cache.
+        payload["messages"] = [{"role": "system", "content": prompt.text}, *payload["messages"]]
 
     settings = request.app.state.settings
     router: Router = request.app.state.router
     try:
-        plan = router.plan(payload)
+        with stage("route.plan", requested=req.model):
+            plan = router.plan(payload, st.request_id)
     except ModelNotFound as exc:
         return _finish_chat_response(
             openai_error(
@@ -394,6 +440,8 @@ async def chat_completions(
             auth,
             req.model,
         )
+
+    st.variant = plan.variant
 
     # Only route to aliases whose cost we can record. Unpriced aliases are
     # skipped inside a tier; if nothing priced is left, fail before any
@@ -459,6 +507,7 @@ async def chat_completions(
         st.model_used, st.provider = lookup.entry["model_alias"], "cache"
         st.provider_ms, st.attempts = 0, 0
         st.route_tier, st.route_score = plan.tier, plan.score
+        st.variant = None  # no model ran: hits must not count in the A/B comparison
         headers = dict(response.headers)
         headers.update(
             {
@@ -494,10 +543,20 @@ async def chat_completions(
     if info.bypass_reason:
         response.headers["X-Cache-Bypass"] = info.bypass_reason
 
+    async def attempt(candidate: str, timeout: float) -> dict[str, Any]:
+        # One span per provider attempt, so the trace waterfall shows fallbacks.
+        # Exceptions are recorded on the span and marked as errors.
+        with stage(
+            "provider.attempt",
+            alias=candidate,
+            provider=router.alias_provider[candidate],
+        ):
+            return await router.chat(candidate, payload, timeout)
+
     try:
         alias, result, attempts = await router.executor.run(
             plan.candidates,
-            lambda candidate, timeout: router.chat(candidate, payload, timeout),
+            attempt,
             time.monotonic() + settings.request_deadline_s,
             hedge=(
                 not req.stream
@@ -564,14 +623,15 @@ async def chat_completions(
     # Output guardrail. Spend was already recorded: the provider is paid regardless.
     findings: dict[str, int] = {}
     if auth.output_action != "off":
-        result, taken, findings = await asyncio.to_thread(
-            apply_output_policy,
-            result,
-            auth.output_action,
-            request.app.state.analyzer,
-            request.app.state.output_rules,
-            settings,
-        )
+        with stage("guardrails.output", action=auth.output_action):
+            result, taken, findings = await asyncio.to_thread(
+                apply_output_policy,
+                result,
+                auth.output_action,
+                request.app.state.analyzer,
+                request.app.state.output_rules,
+                settings,
+            )
         st.output_action = taken  # none | flagged | redacted | replaced
         if taken != "none":
             response.headers["X-Output-Guardrail"] = taken
@@ -657,4 +717,4 @@ async def handle_openai_error(
     exc: OpenAIAPIError,
 ) -> JSONResponse:
     _ = _request
-    return openai_error(exc.status_code, exc.message, exc.type, exc.code)
+    return openai_error(exc.status_code, exc.message, exc.type, exc.code, exc.headers)

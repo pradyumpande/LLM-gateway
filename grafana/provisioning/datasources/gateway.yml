@@ -1,0 +1,19 @@
+# Read-only connection for dashboards. Grafana runs inside Docker, so it reaches
+# Postgres by its compose service name (postgres:5432), not localhost.
+# grafana_ro can read usage_logs, audit_log and teams(id, name) only.
+# The password is for local use only; on a cloud database use a real secret.
+apiVersion: 1
+datasources:
+  - name: Gateway DB
+    uid: gateway-pg
+    type: grafana-postgresql-datasource
+    access: proxy
+    url: postgres:5432
+    user: grafana_ro
+    isDefault: true
+    jsonData:
+      database: gateway
+      sslmode: disable
+      postgresVersion: 1600
+    secureJsonData:
+      password: grafana_ro

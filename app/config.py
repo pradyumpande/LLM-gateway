@@ -82,7 +82,7 @@ class Settings(BaseSettings):
     log_pool_max: int = Field(default=3, gt=0)
     # Tracing (OpenTelemetry -> OTLP/HTTP, e.g. Jaeger)
     otel_enabled: bool = True
-    otel_exporter_otlp_endpoint: str = "http://localhost:4318"
+    otel_exporter_otlp_endpoint: str = "http://127.0.0.1:4318"
     otel_sample_ratio: float = Field(default=1.0, ge=0, le=1)
     # Output guardrails
     output_scan_max_chars: int = Field(default=200_000, gt=0)
@@ -132,10 +132,29 @@ class RoutingConfig(BaseModel):
     tiers: Dict[str, list[str]] = Field(default_factory=dict)
 
 
+class VariantConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    weight: int = Field(ge=0, le=100)
+    candidates: list[str] = Field(min_length=1)
+
+
+class ExperimentConfig(BaseModel):
+    """A/B test: requests routed to ``applies_to_tier`` are split between
+    variants (each a candidate order) by a hash of the request ID."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    applies_to_tier: str
+    variants: list[VariantConfig] = Field(min_length=1)
+
+
 class ModelsConfig(BaseModel):
     providers: Dict[str, ProviderConfig]
     models: Dict[str, ModelConfig]
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
+    experiments: Dict[str, ExperimentConfig] = Field(default_factory=dict)
 
 
 class UnknownModelAliasError(ValueError):
@@ -181,6 +200,31 @@ def validate_config(
                     f"{alias!r}."
                 )
 
+    experiment_tiers: dict[str, str] = {}
+    for exp_name, exp in cfg.experiments.items():
+        where = f"Experiment {exp_name!r}"
+        if exp.applies_to_tier not in cfg.routing.tiers:
+            raise ValueError(f"{where} applies to unknown tier {exp.applies_to_tier!r}.")
+        if exp.applies_to_tier in experiment_tiers:
+            raise ValueError(
+                f"{where} and {experiment_tiers[exp.applies_to_tier]!r} both apply "
+                f"to tier {exp.applies_to_tier!r}; one experiment per tier."
+            )
+        experiment_tiers[exp.applies_to_tier] = exp_name
+        total = sum(v.weight for v in exp.variants)
+        if total != 100:
+            raise ValueError(f"{where}: variant weights sum to {total}, not 100.")
+        names = [v.name for v in exp.variants]
+        if len(set(names)) != len(names):
+            raise ValueError(f"{where}: variant names must be unique.")
+        for variant in exp.variants:
+            for alias in variant.candidates:
+                if alias not in aliases:
+                    raise ValueError(
+                        f"{where} variant {variant.name!r} references unknown "
+                        f"model alias {alias!r}."
+                    )
+
     available_aliases: set[str] = set()
     for alias, model in cfg.models.items():
         provider = cfg.providers[model.provider]
@@ -204,6 +248,19 @@ def validate_config(
             )
         filtered_tiers[tier] = available
 
+    filtered_experiments: dict[str, ExperimentConfig] = {}
+    for exp_name, exp in cfg.experiments.items():
+        variants = []
+        for variant in exp.variants:
+            available = [a for a in variant.candidates if a in available_aliases]
+            if not available:
+                raise ValueError(
+                    f"Experiment {exp_name!r} variant {variant.name!r} has no "
+                    "models with configured provider API keys."
+                )
+            variants.append(variant.model_copy(update={"candidates": available}))
+        filtered_experiments[exp_name] = exp.model_copy(update={"variants": variants})
+
     return cfg.model_copy(
         update={
             "models": {
@@ -211,7 +268,8 @@ def validate_config(
                 for alias, model in cfg.models.items()
                 if alias in available_aliases
             },
-            "routing": cfg.routing.model_copy(update={"tiers": filtered_tiers})
+            "routing": cfg.routing.model_copy(update={"tiers": filtered_tiers}),
+            "experiments": filtered_experiments,
         }
     )
 
