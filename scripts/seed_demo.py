@@ -16,7 +16,7 @@ import httpx
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-BASE = os.environ.get("GATEWAY_URL", "http://127.0.0.1:8000")  # 127.0.0.1: avoids slow IPv6 localhost on Windows
+BASE = os.getenv("GATEWAY_URL", "http://127.0.0.1:8080")  # 127.0.0.1: avoids slow IPv6 localhost on Windows
 
 
 def admin_token() -> str:

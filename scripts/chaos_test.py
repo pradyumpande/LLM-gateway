@@ -422,7 +422,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--gateway-url",
-        default=os.getenv("GATEWAY_URL", "http://127.0.0.1:8000"),
+        default=os.getenv("GATEWAY_URL", "http://127.0.0.1:8080"),
     )
     parser.add_argument(
         "--admin-token",

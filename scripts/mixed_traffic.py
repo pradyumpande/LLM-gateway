@@ -15,7 +15,7 @@ import random
 import httpx
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-BASE = os.environ.get("GATEWAY_URL", "http://127.0.0.1:8000")
+BASE = os.getenv("GATEWAY_URL", "http://127.0.0.1:8080")
 MOCK_A = "http://127.0.0.1:9000/_control"
 keys = json.loads((ROOT / "demo_keys.json").read_text(encoding="utf-8"))
 TEAMS = ["search-team", "support-team", "finance-team"]
