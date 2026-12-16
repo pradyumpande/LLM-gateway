@@ -272,6 +272,29 @@ def test_ready_returns_503_when_redis_is_down():
     assert response.json()["redis"] == "down"
 
 
+def test_pii_warmup_text_contains_an_email():
+    # Presidio's email validator builds tldextract's trie on first use; startup must pay that.
+    assert "@example.com" in main.PII_WARMUP_TEXT
+
+
+def test_lifespan_starts_when_pii_warmup_hangs(monkeypatch):
+    # A warmup stuck on the network (tldextract fetching the suffix list) left
+    # every pod unready forever. Startup must give up on it and carry on.
+    release = threading.Event()
+    analyzer = SimpleNamespace(analyze=Mock(side_effect=lambda **_: release.wait(5)))
+    monkeypatch.setattr(main, "build_analyzer", Mock(return_value=analyzer))
+    monkeypatch.setattr(main, "PII_WARMUP_TIMEOUT_S", 0.05)
+
+    started = time.monotonic()
+    try:
+        with TestClient(main.app):
+            assert main.app.state.analyzer is analyzer
+            assert time.monotonic() - started < 3
+    finally:
+        release.set()
+    analyzer.analyze.assert_called_once()
+
+
 def test_lifespan_creates_and_closes_shared_http_client():
     async def run():
         async with main.app.router.lifespan_context(main.app):
@@ -352,7 +375,7 @@ def test_lifespan_builds_stores_and_warms_analyzer(monkeypatch):
     assert analyzer_thread_ids[0] != settings_thread_ids[0]
     assert embedder_thread_ids[0] != settings_thread_ids[0]
     analyzer.analyze.assert_called_once_with(
-        text="warm up 98765 43210",
+        text=main.PII_WARMUP_TEXT,
         language="en",
         entities=settings.pii_entities,
     )

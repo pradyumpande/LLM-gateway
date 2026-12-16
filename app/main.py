@@ -54,6 +54,8 @@ class ChatRequest(BaseModel):
     stream: bool = False
 
 
+PII_WARMUP_TEXT = "warm up 98765 43210 warmup@example.com"
+PII_WARMUP_TIMEOUT_S = 30.0
 QDRANT_STARTUP_ATTEMPTS = 5
 QDRANT_RETRY_DELAY_S = 2.0
 
@@ -151,12 +153,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         stack.push_async_callback(usage.stop, 10)
 
         analyzer = await asyncio.to_thread(build_analyzer, settings.pii_mode)
-        await asyncio.to_thread(
-            analyzer.analyze,
-            text="warm up 98765 43210",
-            language="en",
-            entities=settings.pii_entities,
-        )
+        # The email makes Presidio build tldextract's suffix trie now. Built lazily,
+        # the first concurrent requests all race to build it and hold the GIL for seconds.
+        # Bounded: a warmup stuck on the network must not keep the pod unready forever.
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(
+                    analyzer.analyze,
+                    text=PII_WARMUP_TEXT,
+                    language="en",
+                    entities=settings.pii_entities,
+                ),
+                PII_WARMUP_TIMEOUT_S,
+            )
+        except Exception:
+            logger.error("PII analyzer warmup failed; first requests may be slow", exc_info=True)
         app.state.db = db_pool
         app.state.prompts = PromptStore(db_pool)
         app.state.log_pool = log_pool

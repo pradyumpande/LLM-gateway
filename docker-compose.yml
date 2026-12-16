@@ -54,7 +54,7 @@ services:
   gateway:
     build:
       context: .
-      args: {VARIANT: full}
+      args: {VARIANT: full, PII_MODE: presidio, EMBED_BACKEND: fastembed}
     image: llm-gateway:full
     env_file: .env
     environment:                        # override the localhost values in .env
