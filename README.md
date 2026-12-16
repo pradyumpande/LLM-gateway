@@ -5,6 +5,29 @@ gateway key; the gateway checks auth, rate limit, budget and guardrails, serves
 from cache when it can, and otherwise routes to a provider with retries,
 fallback and circuit breakers.
 
+## Web console
+
+Open http://127.0.0.1:8080/ (the compose stack, through nginx) or
+http://127.0.0.1:8000/ (a local uvicorn). `/` redirects to the console at `/ui/`.
+
+- **Team member**: sign in with an API key. *Playground* sends real requests
+  with ready-made examples (cache, semantic cache, strong-tier routing, PII,
+  injection, output guardrail, streaming) and explains every `X-*` header the
+  gateway returned. *My account* shows the team's limits, policies, monthly
+  budget, usage tiles, a 14-day chart, per-model usage and recent requests.
+- **Admin**: sign in with `ADMIN_TOKEN`. Tabs: overview, teams (create, edit,
+  issue keys), API keys (revoke), requests (search by team or request id),
+  providers (breakers, reset), routing (classifier preview), cache purge,
+  audit log (with hash-chain verification) and system (writers, prompts,
+  spend re-seed).
+- *Demo guide* is a step-by-step script for both roles.
+
+The console reads `GET /api/status`, `GET /api/me` (gateway key) and
+`GET /admin/overview|requests|keys` (admin token). They sit outside `/v1`, so
+viewing usage is never logged as usage. Keys and tokens are kept in the
+browser tab's `sessionStorage` only. Set `DOCS_ENABLED=false` on a public
+deployment to hide Swagger; the console itself contains no secrets.
+
 ## Quick start (Windows / PowerShell)
 
 ```powershell

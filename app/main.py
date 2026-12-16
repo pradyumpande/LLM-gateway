@@ -12,6 +12,7 @@ from typing import Any, AsyncGenerator
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 from qdrant_client import AsyncQdrantClient
 
@@ -42,6 +43,7 @@ from app.router.errors import AllProvidersFailed
 from app.router.helpers import all_failed_response, extract_usage, note_attempts
 from app.router.streaming import stream_response
 from app.telemetry import setup_tracing, stage
+from app import ui
 from app.usage.logger import UsageLogger
 from app.usage.pricing import cost_usd
 
@@ -268,6 +270,9 @@ app.add_middleware(ObservabilityMiddleware)
 # already active when ObservabilityMiddleware reads the trace id.
 tracer_provider = setup_tracing(app, _boot_settings)
 app.include_router(admin_router)
+app.include_router(ui.router)
+app.include_router(ui.admin_router)
+app.mount("/ui", StaticFiles(directory=ui.STATIC_DIR, html=True), name="ui")
 logger = logging.getLogger(__name__)
 
 
