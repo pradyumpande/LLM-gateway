@@ -138,7 +138,7 @@ def api_harness(monkeypatch, live_services, analyzer):
             ),
         )
         monkeypatch.setattr(main, "validate_config", lambda config, _env: config)
-        monkeypatch.setattr(main, "build_analyzer", lambda: analyzer)
+        monkeypatch.setattr(main, "build_analyzer", lambda *_: analyzer)
         monkeypatch.setattr(
             main,
             "FastEmbedEmbedder",

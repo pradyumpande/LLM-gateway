@@ -1,18 +1,16 @@
+from __future__ import annotations
+
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from presidio_analyzer import AnalyzerEngine, RecognizerResult
-from presidio_analyzer.nlp_engine import NlpEngineProvider
+# Presidio/spaCy are imported only inside build_analyzer("presidio") and the
+# legacy mask_pii(), so the lite image (PII_MODE=regex) never needs them.
+if TYPE_CHECKING:
+    from presidio_analyzer import AnalyzerEngine, RecognizerResult
 
-from app.guardrails.recognizers import (
-    AadhaarRecognizer,
-    IndianPanRecognizer,
-    IndianPhoneRecognizer,
-    Recognition,
-    recognize_pii,
-)
+    from app.guardrails.recognizers import Recognition
 
 
 DEFAULT_ENTITIES = [
@@ -76,7 +74,25 @@ def total_text_chars(messages: Sequence[dict[str, Any]]) -> int:
     return text_length
 
 
-def build_analyzer() -> AnalyzerEngine:
+def build_analyzer(mode: str = "presidio"):
+    """PII engine for PII_MODE: "presidio" (full image) or "regex" (lite image)."""
+    if mode == "regex":
+        from app.guardrails.regex_engine import RegexAnalyzer
+
+        return RegexAnalyzer()
+    try:
+        from presidio_analyzer import AnalyzerEngine
+        from presidio_analyzer.nlp_engine import NlpEngineProvider
+
+        from app.guardrails.recognizers import (
+            AadhaarRecognizer,
+            IndianPanRecognizer,
+            IndianPhoneRecognizer,
+        )
+    except ImportError as e:
+        raise RuntimeError(
+            "PII_MODE=presidio needs the full image. Set PII_MODE=regex for the lite build."
+        ) from e
     nlp_engine = NlpEngineProvider(
         nlp_configuration={
             "nlp_engine_name": "spacy",
@@ -203,11 +219,11 @@ def mask_pii(
     recognitions: Sequence[Recognition] | None = None,
     score_threshold: float = 0.5,
 ) -> tuple[str, list[Recognition]]:
-    matches = (
-        list(recognitions)
-        if recognitions is not None
-        else recognize_pii(text, score_threshold)
-    )
+    if recognitions is None:
+        from app.guardrails.recognizers import recognize_pii  # legacy path, full image only
+
+        recognitions = recognize_pii(text, score_threshold)
+    matches = list(recognitions)
     masked_text = text
     for match in reversed(matches):
         if match.entity not in _MASKS:

@@ -1,0 +1,45 @@
+# Render Blueprint: New -> Blueprint -> pick this repo. See deploy/DEPLOY.md.
+# Builds the Dockerfile's default "lite" variant (regex PII + Gemini embeddings),
+# which fits the free plan's 512 MB. Render sets PORT; the image listens on it.
+services:
+  - type: web
+    name: llm-gateway
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: day7
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: false
+    envVars:
+      - {key: PII_MODE, value: regex}
+      - {key: EMBED_BACKEND, value: gemini}
+      - {key: GEMINI_EMBED_DIM, value: "768"}
+      - {key: MODELS_CONFIG_PATH, value: config/models.yaml}
+      - {key: DOCS_ENABLED, value: "false"}
+      - {key: OTEL_ENABLED, value: "false"}
+      - {key: WEB_CONCURRENCY, value: "1"}
+      - {key: DB_POOL_MAX, value: "4"}
+      - {key: LOG_POOL_MAX, value: "2"}
+      - {key: USAGE_QUEUE_MAX, value: "2000"}
+      - {key: CACHE_LOOKUP_TIMEOUT_S, value: "2.5"}
+      - {key: CACHE_TTL_SECONDS, value: "3600"}
+      - {key: SEMANTIC_THRESHOLD, value: "0.95"}
+      # secrets: Render asks for these when the Blueprint is applied
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: QDRANT_URL
+        sync: false
+      - key: QDRANT_API_KEY
+        sync: false
+      - key: ADMIN_TOKEN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false

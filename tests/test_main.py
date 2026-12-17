@@ -6,7 +6,7 @@ import uuid
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import httpx
 import pytest
@@ -39,6 +39,14 @@ def mock_external_services(monkeypatch):
         lambda: SimpleNamespace(
             database_url="postgresql://test",
             log_pool_max=1,
+            db_pool_max=2,
+            db_pooler=False,
+            pii_mode="presidio",
+            embed_backend="fastembed",
+            gemini_embed_model="gemini-embedding-001",
+            gemini_embed_dim=768,
+            cache_redis_urls="",
+            docs_enabled=True,
             usage_queue_max=100,
             usage_batch_size=10,
             usage_flush_interval_s=0.1,
@@ -98,7 +106,7 @@ def mock_external_services(monkeypatch):
     monkeypatch.setattr(
         main,
         "FastEmbedEmbedder",
-        Mock(return_value=SimpleNamespace(dim=384, name="test-model")),
+        Mock(return_value=_fake_embedder("test-model")),
     )
     monkeypatch.setattr(
         main.db,
@@ -135,6 +143,11 @@ def mock_external_services(monkeypatch):
     )
     yield
     main.app.dependency_overrides.pop(authenticate, None)
+
+
+def _fake_embedder(name, dim=384):
+    # Startup warms the embedder and checks the vector length before using it.
+    return SimpleNamespace(dim=dim, name=name, embed=AsyncMock(return_value=[0.0] * dim))
 
 
 def _models_config():
@@ -232,6 +245,56 @@ def test_health_returns_status_and_request_id():
     assert request_id.version == 4
 
 
+def test_ready_reports_ok_when_postgres_and_redis_answer():
+    def configure(app):
+        app.state.db.fetchval = AsyncMock(return_value=1)
+
+    response = run_request("GET", "/ready", configure_app=configure)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["postgres"] == "ok"
+    assert body["redis"] == "ok"
+    assert body["qdrant"] == "disabled"
+    assert body["usage_writer_healthy"] is True
+    assert response.headers["x-pod"]
+
+
+def test_ready_returns_503_when_redis_is_down():
+    def configure(app):
+        app.state.db.fetchval = AsyncMock(return_value=1)
+        app.state.redis.ping = AsyncMock(side_effect=ConnectionError("redis down"))
+
+    response = run_request("GET", "/ready", configure_app=configure)
+
+    assert response.status_code == 503
+    assert response.json()["postgres"] == "ok"
+    assert response.json()["redis"] == "down"
+
+
+def test_pii_warmup_text_contains_an_email():
+    # Presidio's email validator builds tldextract's trie on first use; startup must pay that.
+    assert "@example.com" in main.PII_WARMUP_TEXT
+
+
+def test_lifespan_starts_when_pii_warmup_hangs(monkeypatch):
+    # A warmup stuck on the network (tldextract fetching the suffix list) left
+    # every pod unready forever. Startup must give up on it and carry on.
+    release = threading.Event()
+    analyzer = SimpleNamespace(analyze=Mock(side_effect=lambda **_: release.wait(5)))
+    monkeypatch.setattr(main, "build_analyzer", Mock(return_value=analyzer))
+    monkeypatch.setattr(main, "PII_WARMUP_TIMEOUT_S", 0.05)
+
+    started = time.monotonic()
+    try:
+        with TestClient(main.app):
+            assert main.app.state.analyzer is analyzer
+            assert time.monotonic() - started < 3
+    finally:
+        release.set()
+    analyzer.analyze.assert_called_once()
+
+
 def test_lifespan_creates_and_closes_shared_http_client():
     async def run():
         async with main.app.router.lifespan_context(main.app):
@@ -262,6 +325,13 @@ def test_lifespan_loads_and_validates_models_config(monkeypatch):
 
 def test_lifespan_builds_stores_and_warms_analyzer(monkeypatch):
     settings = main.Settings()
+    # The embedder is only built when the semantic cache is on (Day 7).
+    settings.semantic_enabled = True
+    monkeypatch.setattr(main, "AsyncQdrantClient", Mock(return_value=SimpleNamespace(close=AsyncMock())))
+    monkeypatch.setattr(
+        main, "SemanticCache", Mock(return_value=SimpleNamespace(ensure_collection=AsyncMock()))
+    )
+    monkeypatch.setattr(main, "cleanup_loop", AsyncMock())
     analyzer = SimpleNamespace(analyze=Mock(return_value=[]))
 
     settings_thread_ids = []
@@ -272,7 +342,8 @@ def test_lifespan_builds_stores_and_warms_analyzer(monkeypatch):
         settings_thread_ids.append(threading.get_ident())
         return settings
 
-    def build_analyzer():
+    def build_analyzer(mode):
+        assert mode == settings.pii_mode
         analyzer_thread_ids.append(threading.get_ident())
         return analyzer
 
@@ -280,7 +351,7 @@ def test_lifespan_builds_stores_and_warms_analyzer(monkeypatch):
         embedder_thread_ids.append(threading.get_ident())
         assert model_name == settings.embed_model
         assert cache_dir == settings.fastembed_cache_dir
-        return SimpleNamespace(dim=384, name=model_name)
+        return _fake_embedder(model_name)
 
     build = Mock(side_effect=build_analyzer)
     monkeypatch.setattr(main, "Settings", load_settings)
@@ -293,7 +364,7 @@ def test_lifespan_builds_stores_and_warms_analyzer(monkeypatch):
         assert main.app.state.settings is settings
         assert main.app.state.cache is not None
 
-    build.assert_called_once_with()
+    build.assert_called_once_with(settings.pii_mode)
     embedder_factory.assert_called_once_with(
         settings.embed_model,
         settings.fastembed_cache_dir,
@@ -304,7 +375,7 @@ def test_lifespan_builds_stores_and_warms_analyzer(monkeypatch):
     assert analyzer_thread_ids[0] != settings_thread_ids[0]
     assert embedder_thread_ids[0] != settings_thread_ids[0]
     analyzer.analyze.assert_called_once_with(
-        text="warm up 98765 43210",
+        text=main.PII_WARMUP_TEXT,
         language="en",
         entities=settings.pii_entities,
     )
@@ -322,18 +393,24 @@ def test_lifespan_connects_and_closes_database_and_redis(monkeypatch):
         Mock(return_value=SimpleNamespace(analyze=Mock(return_value=[]))),
     )
     log_pool = SimpleNamespace(close=AsyncMock())
-    create_pool = AsyncMock(return_value=db_pool)
-    create_log_pool = AsyncMock(return_value=log_pool)
+    create_pool = AsyncMock(side_effect=[db_pool, log_pool])
     create_client = Mock(return_value=redis_client)
     monkeypatch.setattr(main.db, "create_pool", create_pool)
-    monkeypatch.setattr(main.db, "create_log_pool", create_log_pool)
     monkeypatch.setattr(main.redis_client, "create_client", create_client)
 
     with TestClient(main.app):
-        create_pool.assert_awaited_once_with("postgresql://test")
-        create_log_pool.assert_awaited_once_with(
-            "postgresql://test", settings.log_pool_max
-        )
+        assert create_pool.await_args_list == [
+            call(
+                "postgresql://test",
+                max_size=settings.db_pool_max,
+                pooler=settings.db_pooler,
+            ),
+            call(
+                "postgresql://test",
+                max_size=settings.log_pool_max,
+                pooler=settings.db_pooler,
+            ),
+        ]
         assert main.app.state.log_pool is log_pool
         assert main.app.state.usage.pool is log_pool
         create_client.assert_called_once_with("redis://test")
@@ -372,14 +449,14 @@ def test_lifespan_initializes_and_closes_semantic_cache(monkeypatch):
         api_key="test-qdrant-key",
         timeout=5,
     )
-    collection_name.assert_called_once_with(settings.embed_model)
+    collection_name.assert_called_once_with("test-model")
     semantic_factory.assert_called_once_with(
         qdrant,
         "semantic_cache_test",
         384,
         settings.semantic_threshold,
         settings.cache_ttl_seconds,
-        settings.embed_model,
+        "test-model",
     )
     semantic.ensure_collection.assert_awaited_once()
     cleanup.assert_called_once_with(semantic, settings.cache_cleanup_interval_s)
@@ -399,9 +476,12 @@ def test_lifespan_disables_semantic_cache_if_qdrant_startup_fails(monkeypatch):
     monkeypatch.setattr(main, "SemanticCache", Mock(return_value=semantic))
     cleanup = AsyncMock()
     monkeypatch.setattr(main, "cleanup_loop", cleanup)
+    monkeypatch.setattr(main, "QDRANT_RETRY_DELAY_S", 0)
 
     with TestClient(main.app):
         assert main.app.state.cache.semantic is None
+
+    assert semantic.ensure_collection.await_count == main.QDRANT_STARTUP_ATTEMPTS
 
     cleanup.assert_not_called()
     qdrant.close.assert_awaited_once()

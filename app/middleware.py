@@ -11,6 +11,7 @@ or response text.
 
 import logging
 import re
+import socket
 import time
 import uuid
 from datetime import datetime, timezone
@@ -20,6 +21,9 @@ from opentelemetry import trace
 from starlette.datastructures import MutableHeaders
 
 from app.usage.logger import UsageRecord
+
+# Which replica answered: lets load tests see nginx spreading requests.
+POD = socket.gethostname()
 
 log = logging.getLogger("gateway.obs")
 
@@ -61,6 +65,7 @@ class ObservabilityMiddleware:
                 seen["status"] = message["status"]
                 headers = MutableHeaders(scope=message)
                 headers["X-Request-Id"] = rid
+                headers["X-Pod"] = POD
                 if trace_id:
                     headers["X-Trace-Id"] = trace_id
                 if state.get("pii_masked_count"):

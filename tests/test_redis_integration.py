@@ -215,6 +215,14 @@ async def test_mock_fast_budget_rejects_after_first_success(
         lambda: SimpleNamespace(
             database_url="postgresql://test",
             log_pool_max=1,
+            db_pool_max=2,
+            db_pooler=False,
+            pii_mode="presidio",
+            embed_backend="fastembed",
+            gemini_embed_model="gemini-embedding-001",
+            gemini_embed_dim=768,
+            cache_redis_urls="",
+            docs_enabled=True,
             usage_queue_max=100,
             usage_batch_size=10,
             usage_flush_interval_s=0.1,
@@ -292,7 +300,7 @@ async def test_mock_fast_budget_rejects_after_first_success(
     )
     monkeypatch.setattr(
         "app.main.build_analyzer",
-        lambda: SimpleNamespace(analyze=lambda **kwargs: []),
+        lambda *_: SimpleNamespace(analyze=lambda **kwargs: []),
     )
     monkeypatch.setattr(
         "app.main.db.create_pool",

@@ -9,3 +9,7 @@ __pycache__/
 
 # demo keys created by scripts/seed_demo.py (live API keys)
 demo_keys.json
+
+# Day 7: cloud secrets and load-test output
+deploy/cloud.env
+loadtest/results/

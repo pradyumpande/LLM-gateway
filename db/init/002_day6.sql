@@ -49,7 +49,7 @@ DO $$ BEGIN
     CREATE ROLE grafana_ro LOGIN PASSWORD 'grafana_ro';
   END IF;
 END $$;
-GRANT CONNECT ON DATABASE gateway TO grafana_ro;
+DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO grafana_ro', current_database()); END $$;
 GRANT USAGE ON SCHEMA public TO grafana_ro;
 GRANT SELECT ON usage_logs, audit_log TO grafana_ro;
 GRANT SELECT (id, name) ON teams TO grafana_ro;   -- never expose keys or budgets

@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import logging
 import secrets
@@ -16,7 +17,8 @@ log = logging.getLogger("gateway.auth")
 # Without it a frozen database (connections hang, not refused) would hang
 # every request whose key is not in the 60 s auth cache.
 AUTH_DB_TIMEOUT_S = 5.0
-AUTH_RETRY_AFTER_S = 5
+AUTH_DB_RETRY_DELAY_S = 0.5  # one retry: a serverless database may be waking up
+AUTH_RETRY_AFTER_S = 2
 
 
 def generate_key() -> str:
@@ -51,12 +53,12 @@ def _unauthorized() -> OpenAIAPIError:
     )
 
 
-def _auth_unavailable() -> OpenAIAPIError:
+def _db_unavailable() -> OpenAIAPIError:
     return OpenAIAPIError(
         status=503,
         message="Key verification is temporarily unavailable. Retry shortly.",
         type="server_error",
-        code="auth_unavailable",
+        code="db_unavailable",
         headers={"Retry-After": str(AUTH_RETRY_AFTER_S)},
     )
 
@@ -82,10 +84,10 @@ async def authenticate(request: Request) -> AuthContext:
                 await redis.delete(cache_key)
 
         try:
-            row = await bounded(_lookup(request.app.state.db, hashed_key), AUTH_DB_TIMEOUT_S)
+            row = await fetch_key_row(request.app.state.db, hashed_key)
         except DB_UNAVAILABLE as exc:
             log.warning("key lookup failed, database unavailable: %s", type(exc).__name__)
-            raise _auth_unavailable() from exc
+            raise _db_unavailable() from exc
         if row is None:
             await redis.set(cache_key, "invalid", ex=10)
             raise _unauthorized()
@@ -93,6 +95,18 @@ async def authenticate(request: Request) -> AuthContext:
         context = AuthContext.model_validate(dict(row))
         await redis.set(cache_key, context.model_dump_json(), ex=60)
         return _remember(request, context)
+
+
+async def fetch_key_row(db, hashed_key: str):
+    """The key's team row; one retry on transient errors (cold serverless DB).
+    Each attempt is bounded, because a frozen database hangs instead of refusing."""
+    for attempt in (1, 2):
+        try:
+            return await bounded(_lookup(db, hashed_key), AUTH_DB_TIMEOUT_S)
+        except DB_UNAVAILABLE:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(AUTH_DB_RETRY_DELAY_S)
 
 
 async def _lookup(db, hashed_key: str):

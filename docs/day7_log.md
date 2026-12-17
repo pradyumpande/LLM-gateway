@@ -6,7 +6,7 @@ are copied from real command output.
 | Step | Name | Status |
 |---|---|---|
 | 0 | Preflight and discovery | PASS |
-| 1 | Lite/full switches, `/ready`, pool settings | pending |
+| 1 | Lite/full switches, `/ready`, pool settings | PASS |
 | 2 | Dockerfile, compose, nginx, 3 pods | pending |
 | 3 | Shared limiter proof, per-pod breakers | pending |
 | 4 | Consistent hashing, sharded exact cache | pending |
@@ -56,3 +56,49 @@ are copied from real command output.
 **Verify.**
 - `python scripts/wait_ready.py --help` OK. All helpers and the edited scripts compile. `count_rows.py` printed `4008`.
 - `pytest -q` after the changes: one run showed `1 failed, 451 passed`; the next 5 full runs were `452 passed`, and 15 runs of the timing-sensitive files (writer, db, audit, streaming, prompts, experiments) had no failures. The failing test's name was not captured, so it is an **unidentified intermittent failure (1 in 7 full runs)**. From now on every run uses `-rf` so a recurrence is named.
+
+---
+
+## Step 1: Lite/full switches, `/ready`, pool settings: PASS
+
+**What changed.**
+- **1a Settings** (`app/config.py`, `.env.example`): `PII_MODE` (`presidio`|`regex`, Literal-validated), `EMBED_BACKEND` (`fastembed`|`gemini`), `GEMINI_EMBED_MODEL`, `GEMINI_EMBED_DIM`, `DB_POOL_MAX`, `DB_POOLER`, `CACHE_REDIS_URLS`, `DOCS_ENABLED`. An invalid `PII_MODE` fails with `Input should be 'presidio' or 'regex'`.
+- **1b Regex PII** (`app/guardrails/regex_engine.py`, as given). `build_analyzer(mode)` returns `RegexAnalyzer` for `regex`, and imports Presidio lazily for `presidio`. A missing Presidio raises a clear `RuntimeError` naming `PII_MODE=regex`.
+- **1c Gemini embedder** (`GeminiEmbedder` in `app/cache/embedder.py`). The key travels in the `x-goog-api-key` header, never in the URL. At startup the embedder is warmed up and its vector length checked; any failure disables the semantic cache. The Qdrant collection is named from `embedder.name`. `ensure_collection` is retried 5 times, 2 s apart.
+- **1d DB, Redis, auth.**
+  - `db.create_pool(dsn, max_size=, pooler=)` sets `timeout=10`, `command_timeout=20` and `max_inactive_connection_lifetime=240`. `statement_cache_size` is 0 behind a pooler, otherwise 100.
+  - Redis client: `socket_timeout=2`, `socket_connect_timeout=2`, `health_check_interval=30`.
+  - Auth retries the key lookup once after 0.5 s, then returns `503 db_unavailable` with `Retry-After: 2`.
+- **1e** Added `GET /ready`, gated `/docs` and `/openapi.json` on `DOCS_ENABLED` (redoc off), added an `X-Pod` header on every response, and added the mock's `GET /_last`.
+- **1f** New tests: `test_lite_imports.py`, `test_regex_engine.py`, `test_pii_modes.py`, `test_gemini_embedder.py`, plus `/ready` 200 and 503 tests in `test_main.py`.
+
+**Test updates (spec changes, no assertion weakened).**
+- The fake `Settings` namespaces gained the new fields.
+- `test_db_clients.py` asserts the new pool and Redis kwargs, and a new test covers `pooler=True` setting `statement_cache_size=0`.
+- `test_main.py`:
+  - The two pools are now both `create_pool` calls; the test asserts both sets of kwargs.
+  - The analyzer is built with `settings.pii_mode`.
+  - Fake embedders got an async `embed`, because startup now warms them up.
+  - The semantic test asserts the collection is named from `embedder.name`.
+  - The Qdrant-failure test patches the retry delay to 0 and now also asserts 5 attempts.
+  - The analyzer-warmup test turns `semantic_enabled` on, because the embedder is now built only when the semantic cache is enabled.
+- Three `build_analyzer` fakes (`lambda: ...`) now accept the mode argument.
+- Auth outage tests expect `db_unavailable` / `Retry-After: 2` and 2 lookups. A new test covers a cold DB that succeeds on the retry.
+
+**Verify.**
+- `pytest -q -p no:cacheprovider -rf`: **`476 passed, 2 warnings in 91.26s`**. This includes all Day 1–6 tests and the existing PII API tests, which run in the default `presidio` mode.
+- `grep -rn "presidio\|spacy\|fastembed" app/`:
+  - `fastembed` is imported inside `FastEmbedEmbedder.__init__`.
+  - In `pii.py`, Presidio is imported only under `TYPE_CHECKING` and inside `build_analyzer`'s `try/except ImportError`.
+  - The one module-level import is in `app/guardrails/recognizers.py`. That module is imported only lazily, from `build_analyzer`, `mask_pii` and `inspect_input`.
+  - `test_lite_imports.py` proves `import app.main` works with presidio, spacy and fastembed blocked.
+- Regex PII on `tests/data/pii_cases.jsonl` at threshold 0.5: **TP=48 FP=6 FN=0, precision=0.889, recall=1.000** (bar: 0.85). All 6 FPs are Verhoeff-valid 12-digit numbers labelled as non-Aadhaar ("Parcel UID 482917305614", "Order UID …", "Batch UID …", "Tracking UID …", "Reference UID …", "Dispatch UID …"). Regex cannot use the surrounding context, so it can't tell these apart; Step 9 will report this.
+
+**Deviations from the prompt.**
+1. `app/guardrails/recognizers.py` keeps its module-level Presidio import. It is the Presidio plugin module and is now only imported lazily, so the lite image never loads it.
+2. Auth's 503 code is `db_unavailable` with `Retry-After: 2`. It replaces Day 6's `auth_unavailable`/`Retry-After: 5`, and the README was updated to match. Each lookup attempt is wrapped in `db.bounded(..., 5)` rather than `wait_for`, because on a frozen DB `wait_for` hangs on asyncpg's cancel (measured on Day 6).
+3. `/ready` probes use `db.bounded` instead of `asyncio.wait_for`, for the same reason. It also handles `app.state.cache` being `None`.
+4. `db.create_log_pool` was removed. Both pools come from `db.create_pool` with their own `max_size`.
+5. The embedder fail-open covers `fastembed` too, not only Gemini: if the model can't load, the gateway serves exact cache only.
+6. The Gemini key is read from the existing `settings.gemini_api_key` field.
+7. `/docs` gating reads a module-level `Settings()` (`_boot_settings`), which is also passed to `setup_tracing`. Before, `setup_tracing` created its own instance.
