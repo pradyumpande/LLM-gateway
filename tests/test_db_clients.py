@@ -1,3 +1,4 @@
+import pytest
 import asyncio
 from unittest.mock import AsyncMock, Mock
 
@@ -50,3 +51,17 @@ def test_create_redis_client_decodes_responses(monkeypatch):
         socket_connect_timeout=2,
         health_check_interval=30,
     )
+
+
+@pytest.mark.parametrize(
+    ("dsn", "expected"),
+    [
+        ("postgresql://u:p@h/db?sslmode=require&channel_binding=require", "postgresql://u:p@h/db?sslmode=require"),
+        ("postgresql://u:p@h/db?channel_binding=require&sslmode=require", "postgresql://u:p@h/db?sslmode=require"),
+        ("postgresql://u:p@h/db?channel_binding=require", "postgresql://u:p@h/db"),
+        ("postgresql://u:p@h/db", "postgresql://u:p@h/db"),
+    ],
+)
+def test_clean_dsn_drops_channel_binding_only(dsn, expected):
+    # Neon's copied URL carries channel_binding=require, which asyncpg rejects.
+    assert db.clean_dsn(dsn) == expected

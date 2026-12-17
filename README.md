@@ -28,6 +28,12 @@ viewing usage is never logged as usage. Keys and tokens are kept in the
 browser tab's `sessionStorage` only. Set `DOCS_ENABLED=false` on a public
 deployment to hide Swagger; the console itself contains no secrets.
 
+## Deploying
+
+A free public deployment (Render + Neon + Upstash + Qdrant Cloud, lite image) is
+described step by step in [deploy/DEPLOY.md](deploy/DEPLOY.md); `render.yaml` is the
+Render Blueprint.
+
 ## Quick start (Windows / PowerShell)
 
 ```powershell

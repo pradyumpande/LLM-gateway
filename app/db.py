@@ -1,4 +1,5 @@
 import asyncio
+import re
 
 import asyncpg
 
@@ -52,11 +53,17 @@ def _reap(task: asyncio.Task) -> None:
         task.exception()  # mark as retrieved: no "exception was never retrieved"
 
 
+def clean_dsn(dsn: str) -> str:
+    """Drop URL parameters asyncpg rejects. Neon's copied connection strings carry
+    channel_binding=require; sslmode=require (also in them) still applies."""
+    return re.sub(r"([?&])channel_binding=[^&]*&?", r"\1", dsn).rstrip("?&")
+
+
 async def create_pool(dsn: str, *, max_size: int, pooler: bool = False) -> asyncpg.Pool:
     """Used for both pools: the main one (request path) and the small log pool
     (background writers), so a slow log insert never starves auth of connections."""
     return await asyncpg.create_pool(
-        dsn,
+        clean_dsn(dsn),
         min_size=1,
         max_size=max_size,
         timeout=10,  # connect
