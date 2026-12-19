@@ -1,0 +1,24 @@
+providers:
+  mock-a: {base_url: http://mock-a:9000/v1, api_key_env: MOCK_API_KEY}
+  mock-b: {base_url: http://mock-b:9000/v1, api_key_env: MOCK_API_KEY}
+  mock-c: {base_url: http://mock-c:9000/v1, api_key_env: MOCK_API_KEY}
+
+models:
+  cheap-a: {provider: mock-a, model_id: mock-a-small}
+  cheap-b: {provider: mock-b, model_id: mock-b-small}
+  strong-b: {provider: mock-b, model_id: mock-b-large}
+  strong-c: {provider: mock-c, model_id: mock-c-large}
+  mock-fast: {provider: mock-a, model_id: mock-1}
+
+routing:
+  strong_threshold: 1
+  tiers:
+    cheap: [cheap-a, cheap-b]
+    strong: [strong-b, strong-c]
+
+experiments:
+  cheap_order_test:
+    applies_to_tier: cheap
+    variants:
+      - {name: control,   weight: 90, candidates: [cheap-a, cheap-b]}
+      - {name: treatment, weight: 10, candidates: [cheap-b, cheap-a]}

@@ -1,0 +1,14 @@
+.git
+.venv
+.venv313
+__pycache__
+*.pyc
+.env
+deploy/cloud.env
+demo_keys.json
+.cache
+tests
+scripts
+loadtest/results
+grafana
+docs

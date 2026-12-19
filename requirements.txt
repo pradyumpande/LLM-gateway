@@ -1,17 +1,7 @@
-fastapi
-uvicorn[standard]
-httpx
-pydantic-settings
-pyyaml
+-r requirements-lite.txt
+presidio-analyzer
+spacy
+fastembed
 openai
 pytest
 pytest-asyncio
-asyncpg
-redis
-presidio-analyzer
-fastembed
-qdrant-client
-opentelemetry-api
-opentelemetry-sdk
-opentelemetry-exporter-otlp-proto-http
-opentelemetry-instrumentation-fastapi

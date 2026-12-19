@@ -2,7 +2,7 @@ import os
 import logging
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, Literal, Optional, Tuple
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -80,6 +80,15 @@ class Settings(BaseSettings):
     usage_flush_interval_s: float = Field(default=1.0, gt=0)
     audit_queue_max: int = Field(default=5_000, gt=0)
     log_pool_max: int = Field(default=3, gt=0)
+    # Deployment switches: "full" image = presidio + fastembed; "lite" = regex + gemini
+    pii_mode: Literal["presidio", "regex"] = "presidio"
+    embed_backend: Literal["fastembed", "gemini"] = "fastembed"
+    gemini_embed_model: str = "gemini-embedding-001"
+    gemini_embed_dim: int = Field(default=768, gt=0)
+    db_pool_max: int = Field(default=10, gt=0)
+    db_pooler: bool = False  # true behind pgbouncer (transaction mode): no prepared statements
+    cache_redis_urls: str = ""  # comma-separated exact-cache nodes; empty = main Redis
+    docs_enabled: bool = True
     # Tracing (OpenTelemetry -> OTLP/HTTP, e.g. Jaeger)
     otel_enabled: bool = True
     otel_exporter_otlp_endpoint: str = "http://127.0.0.1:4318"

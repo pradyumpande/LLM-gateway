@@ -231,7 +231,7 @@ def gw(monkeypatch, analyzer):
     monkeypatch.setattr(admin_routes, "Settings", lambda: settings)
     monkeypatch.setattr(main, "load_models_config", lambda _path: _models_config())
     monkeypatch.setattr(main, "validate_config", lambda config, _env: config)
-    monkeypatch.setattr(main, "build_analyzer", lambda: analyzer)
+    monkeypatch.setattr(main, "build_analyzer", lambda *_: analyzer)
     monkeypatch.setattr(main, "FastEmbedEmbedder",
                         lambda name, cache_dir: SimpleNamespace(dim=384, name=name))
     monkeypatch.setattr(main.db, "create_pool", _async_return(database))

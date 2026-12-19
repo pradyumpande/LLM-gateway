@@ -18,6 +18,7 @@ ctl: dict[str, Any] = {
     "retry_after": None,
     "stream_fail_after": None,
 }
+seen: dict[str, str] = {"text": ""}  # last user text, for GET /_last
 stats = {
     "requests": 0,
     "failures": 0,
@@ -53,6 +54,11 @@ async def get_control() -> dict[str, Any]:
 async def set_control(body: dict[str, Any]) -> dict[str, Any]:
     ctl.update({key: value for key, value in body.items() if key in ctl})
     return ctl
+
+
+@app.get("/_last")
+async def get_last():
+    return seen
 
 
 @app.get("/_stats")
@@ -147,6 +153,7 @@ async def chat(request: Request):
         if isinstance(message, dict) and message.get("role") == "user"
     ]
     last = user_texts[-1] if user_texts else ""
+    seen["text"] = last
     print(f"[mock-{NAME}] model={body.get('model')} last user message: {last}")
 
     reply = f"[{NAME}] Mock reply to: {last}"
